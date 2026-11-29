@@ -84,7 +84,10 @@ made-up client id:
     "unknown".
   - Any other code means "refused".
 - **Known client id:** a redirect onward to the health system's identity
-  provider, which is the patient portal's sign-in page.
+  provider, which is the patient portal's sign-in page. `auth probe` reports
+  its host as `sign_in_host`. A redirect straight back to the loopback
+  listener (a server that skips the sign-in) is also "known", with no
+  `sign_in_host`.
 
 The authorize request carries `response_type=code`, `client_id`,
 `redirect_uri`, `scope`, `state`, `aud`, `code_challenge`,

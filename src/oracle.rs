@@ -105,10 +105,17 @@ pub fn probe_answer(status: u16, location: Option<&str>) -> Probe {
             sign_in_host: None,
         };
     }
+    // A redirect straight back to this computer's listener (a server that
+    // remembers the person's consent) names no sign-in page.
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     Probe {
         answer: ProbeAnswer::Known,
         error: None,
-        sign_in_host: url.host_str().map(str::to_string),
+        sign_in_host: url.host_str().filter(|_| !loopback).map(str::to_string),
     }
 }
 
@@ -173,6 +180,9 @@ mod tests {
         );
         assert_eq!(p.answer, ProbeAnswer::Refused);
         assert_eq!(p.error.as_deref(), Some("access_denied"));
+        let p = probe_answer(302, Some("http://127.0.0.1:7469/callback?code=c&state=s"));
+        assert_eq!(p.answer, ProbeAnswer::Known);
+        assert_eq!(p.sign_in_host, None);
     }
 
     #[test]
