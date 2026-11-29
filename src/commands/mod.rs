@@ -183,6 +183,17 @@ impl Ctx {
             Some(o) => Some(self.org_alias(o)?),
             None => None,
         };
+        if let (Some(typed), Some(tenant)) = (&who.org, &org) {
+            if typed != tenant && !contexts.iter().any(|c| &c.organization == tenant) {
+                return Err(CliError::Auth(format!(
+                    "no patient is signed in at `{typed}` (an alias for tenant {tenant})"
+                ))
+                .with_remedy(format!(
+                    "run `{BIN} auth login --profile {p} --org {typed} --label <WHO>`, or \
+                     check the alias with `{BIN} orgs aliases`"
+                )));
+            }
+        }
         let c =
             crate::session::pick(&p, &contexts, who.patient.as_deref(), org.as_deref())?.clone();
         Ok((p, c))

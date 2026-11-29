@@ -1793,6 +1793,23 @@ fn an_alias_reaches_the_stored_sign_in() {
     };
     let (_, c) = ctx.signed_in(&who).unwrap();
     assert_eq!(c.id, SELF_PATIENT);
+    // An alias to a tenant with no sign-in names both.
+    commands::orgs::run(
+        &ctx,
+        &cerner::cli::OrgsCmd::Alias {
+            name: "twin".into(),
+            org: mock_oracle::TWIN_ID.into(),
+        },
+    )
+    .unwrap();
+    let twin = cerner::cli::PatientArgs {
+        patient: None,
+        org: Some("twin".into()),
+    };
+    let e = ctx.signed_in(&twin).unwrap_err();
+    assert_eq!(e.exit_code(), 3);
+    assert!(e.to_string().contains("`twin`"), "{e}");
+    assert!(e.to_string().contains(mock_oracle::TWIN_ID), "{e}");
     let other = cerner::cli::PatientArgs {
         patient: Some("adult1".into()),
         org: Some("elsewhere".into()),
