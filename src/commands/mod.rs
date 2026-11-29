@@ -179,9 +179,35 @@ impl Ctx {
     ) -> Result<(ProfileName, Context), CliError> {
         let p = self.profile_name()?;
         let contexts = self.contexts(&p)?;
-        let c = crate::session::pick(&p, &contexts, who.patient.as_deref(), who.org.as_deref())?
-            .clone();
+        let org = match &who.org {
+            Some(o) => Some(self.org_alias(o)?),
+            None => None,
+        };
+        if let (Some(typed), Some(tenant)) = (&who.org, &org) {
+            if typed != tenant && !contexts.iter().any(|c| &c.organization == tenant) {
+                return Err(CliError::Auth(format!(
+                    "no patient is signed in at `{typed}` (an alias for tenant {tenant})"
+                ))
+                .with_remedy(format!(
+                    "run `{BIN} auth login --profile {p} --org {typed} --label <WHO>`, or \
+                     check the alias with `{BIN} orgs aliases`"
+                )));
+            }
+        }
+        let c =
+            crate::session::pick(&p, &contexts, who.patient.as_deref(), org.as_deref())?.clone();
         Ok((p, c))
+    }
+
+    /// `--org` as the stored sign-ins name it: an alias (`orgs alias`) is
+    /// its tenant id; anything else is passed as given.
+    pub fn org_alias(&self, org: &str) -> Result<String, CliError> {
+        let cfg = self.config()?;
+        Ok(cfg
+            .org_aliases
+            .get(&org.trim().to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| org.to_string()))
     }
 
     /// [`Self::vault_note`], when there is one.

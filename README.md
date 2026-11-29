@@ -124,7 +124,7 @@ Release assets are `cerner-<target>.tar.gz` and `.sha256` for
 | Command | What it does |
 |---|---|
 | `orgs refresh\|list\|search` | Oracle's list of Millennium tenants (`org-list/v1`), downloaded at most weekly into `~/.cache/cerner`. |
-| `orgs alias <NAME> <ORG>`, `unalias <NAME>`, `aliases` | Your own names for tenants, kept in the config. `--org` takes them. |
+| `orgs alias <NAME> <ORG>`, `unalias <NAME>`, `aliases` | Your own names for tenants, kept in the config. Every `--org` takes them, on sign-in, export, documents, `api` and logout. |
 | `profiles list\|add\|remove` | The logins this install signs in as, one per portal account (`profile-list/v1`). |
 | `auth login --org <ORG> [--label <WHO>]` | Standalone patient launch in the profile's Chrome window (PKCE), keeping a refresh token. |
 | `auth status` / `auth logout [--forget]` | Each of the profile's sign-ins and its state (`auth-status/v1`), and whether this install has its client id (`clients`). `logout` removes one or all; `--forget` also clears the settings other than profiles. |
