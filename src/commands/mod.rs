@@ -179,9 +179,24 @@ impl Ctx {
     ) -> Result<(ProfileName, Context), CliError> {
         let p = self.profile_name()?;
         let contexts = self.contexts(&p)?;
-        let c = crate::session::pick(&p, &contexts, who.patient.as_deref(), who.org.as_deref())?
-            .clone();
+        let org = match &who.org {
+            Some(o) => Some(self.org_alias(o)?),
+            None => None,
+        };
+        let c =
+            crate::session::pick(&p, &contexts, who.patient.as_deref(), org.as_deref())?.clone();
         Ok((p, c))
+    }
+
+    /// `--org` as the stored sign-ins name it: an alias (`orgs alias`) is
+    /// its tenant id; anything else is passed as given.
+    pub fn org_alias(&self, org: &str) -> Result<String, CliError> {
+        let cfg = self.config()?;
+        Ok(cfg
+            .org_aliases
+            .get(&org.trim().to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| org.to_string()))
     }
 
     /// [`Self::vault_note`], when there is one.

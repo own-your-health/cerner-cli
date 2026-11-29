@@ -537,15 +537,16 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
                 Some(o) if o.eq_ignore_ascii_case(orgs::SANDBOX_ID) => {
                     Some(orgs::SANDBOX_ID.to_string())
                 }
-                Some(o) => Some(
+                Some(o) => Some({
+                    let o = &ctx.org_alias(o)?;
                     contexts
                         .iter()
                         .find(|c| {
                             c.organization == *o || c.organization_name.eq_ignore_ascii_case(o)
                         })
                         .map(|c| c.organization.clone())
-                        .unwrap_or_else(|| o.clone()),
-                ),
+                        .unwrap_or_else(|| o.clone())
+                }),
                 None => None,
             };
             match patient {

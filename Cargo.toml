@@ -1,7 +1,7 @@
 [package]
 name = "cerner-cli"
 description = "Pull your own health records from any Oracle Health (Cerner) Millennium health system through its patient-access SMART on FHIR API. Unofficial; not affiliated with Oracle."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # pk-cli-auth's refresh lock (File::lock) needs 1.89.
 rust-version = "1.89"

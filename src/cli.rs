@@ -157,7 +157,7 @@ pub struct LoginArgs {
 
 #[derive(Args, Debug)]
 pub struct LogoutArgs {
-    /// Only sign-ins at this organization.
+    /// Only sign-ins at this organization: its tenant id, name, or an alias.
     #[arg(long, value_name = "ORG")]
     pub org: Option<String>,
     /// Only this patient (FHIR id or label).
@@ -218,7 +218,8 @@ pub struct PatientArgs {
     /// `patients list`. Needed when more than one patient is signed in.
     #[arg(long, value_name = "ID")]
     pub patient: Option<String>,
-    /// Only patients at this organization (its id or name).
+    /// Only patients at this organization: its tenant id, name, or an alias
+    /// from `orgs alias`.
     #[arg(long, value_name = "ORG")]
     pub org: Option<String>,
 }

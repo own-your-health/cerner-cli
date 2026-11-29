@@ -1770,3 +1770,42 @@ fn profiles_remove_takes_the_sign_ins_and_the_browser_profile_with_it() {
     let e = commands::profiles::run(&ctx, &remove(true)).unwrap_err();
     assert_eq!(e.exit_code(), 4, "{e}");
 }
+
+/// An alias names the tenant for the commands that read a stored sign-in
+/// too, and for logout.
+#[test]
+fn an_alias_reaches_the_stored_sign_in() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path(), &mock, |_| {});
+    login(&ctx, "adult1");
+    commands::orgs::run(
+        &ctx,
+        &cerner::cli::OrgsCmd::Alias {
+            name: "home".into(),
+            org: ORG_ID.into(),
+        },
+    )
+    .unwrap();
+    let who = cerner::cli::PatientArgs {
+        patient: Some("adult1".into()),
+        org: Some("Home".into()),
+    };
+    let (_, c) = ctx.signed_in(&who).unwrap();
+    assert_eq!(c.id, SELF_PATIENT);
+    let other = cerner::cli::PatientArgs {
+        patient: Some("adult1".into()),
+        org: Some("elsewhere".into()),
+    };
+    assert_eq!(ctx.signed_in(&other).unwrap_err().exit_code(), 3);
+    commands::auth::run(
+        &ctx,
+        &AuthCmd::Logout(LogoutArgs {
+            org: Some("home".into()),
+            patient: None,
+            forget: false,
+        }),
+    )
+    .unwrap();
+    assert!(ctx.contexts(&p()).unwrap().is_empty());
+}
