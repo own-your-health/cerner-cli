@@ -1,0 +1,64 @@
+{
+  "issuer": "https://authorization.example.org/tenants/11111111-2222-3333-4444-555555555555",
+  "authorization_endpoint": "https://authorization.example.org/tenants/11111111-2222-3333-4444-555555555555/protocols/oauth2/profiles/smart-v1/personas/patient/authorize",
+  "token_endpoint": "https://authorization.example.org/tenants/11111111-2222-3333-4444-555555555555/hosts/fhir-myrecord.example.org/protocols/oauth2/profiles/smart-v1/token",
+  "revocation_endpoint": "https://authorization.example.org/tenants/11111111-2222-3333-4444-555555555555/protocols/oauth2/profiles/smart-v1/token/revoke",
+  "token_endpoint_auth_methods_supported": [
+    "client_secret_basic",
+    "private_key_jwt"
+  ],
+  "token_endpoint_auth_signing_alg_values_supported": [
+    "RS384",
+    "ES384"
+  ],
+  "jwks_uri": "https://authorization.example.org/jwk",
+  "grant_types_supported": [
+    "authorization_code",
+    "client_credentials"
+  ],
+  "scopes_supported": [
+    "fhirUser",
+    "launch",
+    "launch/patient",
+    "offline_access",
+    "online_access",
+    "openid",
+    "patient/Binary.r",
+    "patient/Binary.read",
+    "patient/DocumentReference.read",
+    "patient/DocumentReference.rs",
+    "patient/Observation.read",
+    "patient/Observation.s",
+    "patient/Patient.read",
+    "patient/Patient.rs",
+    "profile"
+  ],
+  "response_types_supported": [
+    "code"
+  ],
+  "management_endpoint": "https://authorization.example.org/tenants/11111111-2222-3333-4444-555555555555/personas/patient/my-authorizations",
+  "introspection_endpoint": "https://authorization.example.org/tokeninfo",
+  "capabilities": [
+    "authorize-post",
+    "launch-ehr",
+    "launch-standalone",
+    "client-public",
+    "client-confidential-asymmetric",
+    "client-confidential-symmetric",
+    "sso-openid-connect",
+    "context-banner",
+    "context-style",
+    "context-standalone-patient",
+    "context-ehr-patient",
+    "permission-patient",
+    "permission-user",
+    "permission-offline",
+    "permission-online",
+    "permission-v1",
+    "permission-v2",
+    "health-cards"
+  ],
+  "code_challenge_methods_supported": [
+    "S256"
+  ]
+}

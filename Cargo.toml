@@ -1,0 +1,54 @@
+[package]
+name = "cerner-cli"
+description = "Pull your own health records from any Oracle Health (Cerner) Millennium health system through its patient-access SMART on FHIR API. Unofficial; not affiliated with Oracle."
+version = "0.1.0"
+edition = "2021"
+# pk-cli-auth's refresh lock (File::lock) needs 1.89.
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+repository = "https://github.com/own-your-health/cerner-cli"
+authors = ["piekstra"]
+keywords = ["fhir", "smart-on-fhir", "cerner", "oracle-health", "health-records"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lib]
+name = "cerner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cerner"
+path = "src/main.rs"
+
+[dependencies]
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-drive = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1" }
+pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.13" }
+pk-med-fhir = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.13" }
+pk-med-smart = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.13", features = ["browser"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+base64 = "0.22"
+sha2 = "0.11"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+# Removing a profile's browser profile under a test's own directory.
+pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.39.1", features = ["test-util"] }
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"
