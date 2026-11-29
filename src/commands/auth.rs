@@ -86,12 +86,16 @@ fn probe(ctx: &Ctx, args: &ProbeArgs) -> Result<(), CliError> {
             v["redirect_uri"].as_str().unwrap_or_default(),
         );
         match v["answer"].as_str().unwrap_or_default() {
-            "known" => println!(
-                "{name} knows this app's client id (config key {client}) with the redirect \
-                 {redirect}; its sign-in page is on {}: \
-                 `{BIN} auth login --profile <NAME> --org {id}` can sign in",
-                v["sign_in_host"].as_str().unwrap_or("an unnamed host")
-            ),
+            "known" => {
+                let page = match v["sign_in_host"].as_str() {
+                    Some(host) => format!("its sign-in page is on {host}"),
+                    None => "it answered straight back to the app, with no sign-in page".into(),
+                };
+                println!(
+                    "{name} knows this app's client id (config key {client}) with the redirect \
+                     {redirect}; {page}: `{BIN} auth login --profile <NAME> --org {id}` can sign in"
+                )
+            }
             "unknown" => println!(
                 "{name} does not know this app's client id (config key {client}) yet ({}). \
                  Oracle provisions a patient app at every health system about 15 minutes \
@@ -155,7 +159,7 @@ pub fn probe_org(ctx: &Ctx, query: &str) -> Result<Value, CliError> {
         request = request.param("nonce", random_token(32)?);
     }
     let resp = block_on(t.send(HttpRequest::get(request.url()?)))?;
-    let probe = oracle::probe_answer(resp.status, resp.header_value("location"));
+    let probe = oracle::probe_answer(resp.status, resp.header_value("location"), &redirect);
     let mut v = json!({
         "org": org.id,
         "organization": org.name,

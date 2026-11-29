@@ -115,7 +115,9 @@ cerner auth probe --org <TENANT>
 the answer:
 
 - **known**: the tenant knows the client id. The answer names the health
-  system's sign-in host, which tells apart tenants that share a name.
+  system's sign-in host (`sign_in_host`), which tells apart tenants that
+  share a name. A tenant that answers straight back to the app, with no
+  sign-in page, gives no `sign_in_host`.
 - **unknown** (`client-type-invalid`): not provisioned yet. Wait and try
   again.
 - **refused**: the redirect URI or a scope does not match the registration.
