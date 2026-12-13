@@ -52,11 +52,13 @@ fn alias(ctx: &Ctx, name: &str, org: &str) -> Result<(), CliError> {
             "the sandbox needs no alias: `--org sandbox`".into(),
         ));
     }
-    let mut cfg = ctx.config()?;
+    let cfg = ctx.config()?;
     let index = index(ctx, false)?;
     let tenant = orgs::resolve(&index.orgs, &cfg.org_aliases, org)?.clone();
-    cfg.org_aliases.insert(name.clone(), tenant.id.clone());
-    ctx.store.save(&cfg)?;
+    ctx.update(|cfg| {
+        cfg.org_aliases.insert(name.clone(), tenant.id.clone());
+        Ok(())
+    })?;
     output::emit(
         ctx.json(),
         "org-alias",
@@ -76,12 +78,10 @@ fn alias(ctx: &Ctx, name: &str, org: &str) -> Result<(), CliError> {
 
 fn unalias(ctx: &Ctx, name: &str) -> Result<(), CliError> {
     let name = alias_name(name)?;
-    let mut cfg = ctx.config()?;
-    let removed = cfg.org_aliases.remove(&name).is_some();
-    if !removed {
-        return Err(CliError::NotFound(format!("no alias `{name}`")));
-    }
-    ctx.store.save(&cfg)?;
+    ctx.update(|cfg| match cfg.org_aliases.remove(&name) {
+        Some(_) => Ok(()),
+        None => Err(CliError::NotFound(format!("no alias `{name}`"))),
+    })?;
     output::emit(
         ctx.json(),
         "org-unalias",

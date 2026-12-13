@@ -247,7 +247,11 @@ impl<T: Wire> Fhir<T> {
     /// `refused_name` is the skip for a reference this client will not
     /// follow (a dot segment, a Binary URL that names no Binary).
     fn failure(&self, e: CliError, refused_name: &'static str) -> Failure {
-        let e = self.settle(e);
+        let e = match self.client.skippable(self.settle(e)) {
+            Ok(e) => e,
+            // No token for this request is none for the next one either.
+            Err(ended) => return Failure::from(ended),
+        };
         if e.is_auth() {
             return if e.reason() == Some(Reason::Forbidden) {
                 Failure::Skip {

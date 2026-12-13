@@ -18,12 +18,15 @@ use mock_oracle::{MockOracle, Pick, CHILD_PATIENT, CLIENT_ID, ORG_ID, PROXY_USER
 use std::sync::Arc;
 
 use cerner::session::{self, Live};
-use cerner::vault::{MemoryVault, Sessions};
+use cerner::vault::Sessions;
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_config::profile::ProfileName;
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Refusal, Vault};
+use pk_cli_config::profile::command::ProfilesWithoutAdopt;
+use pk_cli_config::profile::{ProfileName, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::{CliError, CommonArgs};
+use pk_cli_core::{CliError, CommonArgs, Reason};
 use pk_cli_http::BlockingTransport;
+use pk_cli_secrets::Secret;
 use pk_med_smart::{SessionStore, SmartSession};
 
 fn free_port() -> u16 {
@@ -90,7 +93,9 @@ fn p() -> ProfileName {
 }
 
 fn ctx(dir: &Path, mock: &MockOracle, configure: impl FnOnce(&mut Config)) -> Ctx {
-    let store = ConfigStore::new("cerner").with_override(Some(dir.join("config.json")));
+    let store = ConfigStore::new("cerner")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir);
     let mut cfg = Config {
         client_id: Some(CLIENT_ID.into()),
         directory_url: Some(mock.directory_url()),
@@ -107,11 +112,14 @@ fn ctx(dir: &Path, mock: &MockOracle, configure: impl FnOnce(&mut Config)) -> Ct
             ..CommonArgs::default()
         },
         profile: Some(p().to_string()),
-        store,
-        vault: Arc::new(MemoryVault::default()),
+        store: Arc::new(store),
+        vault: Arc::new(Vault::new(MemoryKeys::new(), dir.join("vault"))),
         lock: RefreshLock::at(dir.join("token-refresh.lock")),
         cache_dir: dir.join("cache"),
-        forget_browser: Box::new(|_: &ProfileName| Ok(false)),
+        browser_profiles: commands::BrowserProfiles {
+            forget: Box::new(|_: &StorageName| Ok(false)),
+            kept: Box::new(|| Ok(Vec::new())),
+        },
         // No Chrome here: the sign-in falls back to `browser`, the stand-in
         // that plays the sign-in page, as the binary falls back to the
         // default one.
@@ -136,8 +144,40 @@ fn login(ctx: &Ctx, label: &str) {
     .unwrap();
 }
 
+/// The profile as the config has it.
+fn signed_in(ctx: &Ctx, name: &str) -> StoredProfile {
+    let name = ProfileName::parse(name).unwrap();
+    ctx.configured().unwrap().stored(&name).unwrap()
+}
+
+fn acct1(ctx: &Ctx) -> StoredProfile {
+    signed_in(ctx, "acct1")
+}
+
+/// The contexts the profile lists.
+fn contexts_of(ctx: &Ctx, name: &str) -> Vec<session::Context> {
+    let p = signed_in(ctx, name);
+    ctx.current(&p).unwrap().unwrap().1.contexts
+}
+
+fn contexts(ctx: &Ctx) -> Vec<session::Context> {
+    contexts_of(ctx, "acct1")
+}
+
 fn sessions(ctx: &Ctx) -> Sessions {
-    Sessions::new(ctx.vault.clone(), p())
+    ctx.sessions(&acct1(ctx))
+}
+
+fn put_text(ctx: &Ctx, c: &session::Context, text: &str) {
+    let entry = sessions(ctx).entry_name(&c.account()).unwrap();
+    ctx.vault.put(&entry, &Secret::new(text)).unwrap();
+}
+
+/// The stored sign-in's text.
+fn text(ctx: &Ctx, c: &session::Context) -> Option<String> {
+    let entry = sessions(ctx).entry_name(&c.account()).unwrap();
+    let text = ctx.vault.get(&entry).unwrap();
+    text.map(|t| t.expose().to_string())
 }
 
 fn stored(ctx: &Ctx, patient: &str) -> SmartSession {
@@ -188,15 +228,15 @@ fn a_sign_in_keeps_a_refresh_token_and_renews_without_the_browser() {
     // the ID token echoed (pk-med-smart refuses one that does not).
     assert_eq!(mock.get(|st| st.nonces), 1);
 
-    let contexts = ctx.contexts(&p()).unwrap();
-    assert_eq!(contexts.len(), 1);
-    assert_eq!(contexts[0].label.as_deref(), Some("adult1"));
-    assert_eq!(contexts[0].relationship.as_deref(), Some("self"));
+    let held = contexts(&ctx);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].label.as_deref(), Some("adult1"));
+    assert_eq!(held[0].relationship.as_deref(), Some("self"));
     assert_eq!(
-        contexts[0].fhir_user.as_deref(),
+        held[0].fhir_user.as_deref(),
         Some(format!("Patient/{SELF_PATIENT}").as_str())
     );
-    assert_eq!(contexts[0].organization_name, mock_oracle::ORG_NAME);
+    assert_eq!(held[0].organization_name, mock_oracle::ORG_NAME);
 
     // An expired access token renews through the refresh token, and the
     // answer's lack of a new one keeps the old one.
@@ -204,7 +244,7 @@ fn a_sign_in_keeps_a_refresh_token_and_renews_without_the_browser() {
     let refresh = expired.tokens.refresh_token.clone();
     expired.tokens.expires_at = Some(0);
     store(&ctx, &expired);
-    let renewed = fresh(&ctx, &contexts[0]).unwrap();
+    let renewed = fresh(&ctx, &held[0]).unwrap();
     assert!(session::is_fresh(&renewed, session::now()));
     assert_ne!(renewed.tokens.access_token, expired.tokens.access_token);
     assert_eq!(mock.get(|st| st.refresh_grants), 1);
@@ -216,16 +256,16 @@ fn a_sign_in_keeps_a_refresh_token_and_renews_without_the_browser() {
     let mut expired = kept;
     expired.tokens.expires_at = Some(0);
     store(&ctx, &expired);
-    fresh(&ctx, &contexts[0]).unwrap();
+    fresh(&ctx, &held[0]).unwrap();
     assert_eq!(mock.get(|st| st.refresh_grants), 2);
 
     // A fresh token is used as is.
-    fresh(&ctx, &contexts[0]).unwrap();
+    fresh(&ctx, &held[0]).unwrap();
     assert_eq!(mock.get(|st| st.refresh_grants), 2);
 
     // The profile's PatientContext: the Keychain account, never the token,
     // and the stored sign-in's state under `status`.
-    let row = commands::auth::patient_dto(&contexts[0], Some(&stored(&ctx, SELF_PATIENT)));
+    let row = commands::auth::patient_dto(&held[0], Some(&stored(&ctx, SELF_PATIENT)));
     assert_eq!(
         row["session"],
         format!("smart/{}/{SELF_PATIENT}", mock_oracle::ORG_ID)
@@ -236,7 +276,7 @@ fn a_sign_in_keeps_a_refresh_token_and_renews_without_the_browser() {
     assert_eq!(row.pointer("/status/renewable"), Some(&true.into()));
     assert!(commands::auth::usable(&row));
     assert!(!row.to_string().contains(&renewed.tokens.access_token));
-    let bare = commands::auth::patient_dto(&contexts[0], None);
+    let bare = commands::auth::patient_dto(&held[0], None);
     assert!(bare.get("status").is_none() && !commands::auth::usable(&bare));
 
     commands::patients::run(&ctx, &PatientsCmd::List { status: true }).unwrap();
@@ -278,7 +318,7 @@ fn a_probe_tells_a_known_client_from_an_unknown_one_and_a_refused_redirect() {
         let mut ctx = ctx(dir.path(), &mock, configure);
         ctx.browser = Box::new(|_: &str| panic!("no browser may open"));
         let v = commands::auth::probe_org(&ctx, ORG_ID).unwrap();
-        assert!(ctx.contexts(&p()).unwrap().is_empty(), "nothing stored");
+        assert!(contexts(&ctx).is_empty(), "nothing stored");
         v
     };
     let known = probe(&|_| {});
@@ -362,16 +402,16 @@ fn a_parent_reaches_a_child_through_proxy_access() {
     mock.set(|st| st.pick = Pick::Child);
     login(&ctx, "child1");
 
-    let contexts = ctx.contexts(&p()).unwrap();
-    assert_eq!(contexts.len(), 2);
-    let child = session::pick(&p(), &contexts, Some("child1"), None).unwrap();
+    let held = contexts(&ctx);
+    assert_eq!(held.len(), 2);
+    let child = session::pick(&p(), &held, Some("child1"), None).unwrap();
     assert_eq!(child.id, CHILD_PATIENT);
     assert_eq!(child.relationship.as_deref(), Some("proxy"));
     assert_eq!(child.fhir_user.as_deref(), Some(PROXY_USER));
     assert!(stored(&ctx, CHILD_PATIENT).renewable());
     // Two people held: a command that reads records must be told which.
     assert_eq!(
-        session::pick(&p(), &contexts, None, None)
+        session::pick(&p(), &held, None, None)
             .unwrap_err()
             .exit_code(),
         2
@@ -386,7 +426,7 @@ fn a_parent_reaches_a_child_through_proxy_access() {
         }),
     )
     .unwrap();
-    let left = ctx.contexts(&p()).unwrap();
+    let left = contexts(&ctx);
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, SELF_PATIENT);
     assert!(sessions(&ctx)
@@ -403,7 +443,7 @@ fn a_parent_reaches_a_child_through_proxy_access() {
         }),
     )
     .unwrap();
-    assert!(ctx.contexts(&p()).unwrap().is_empty());
+    assert!(contexts(&ctx).is_empty());
     // --forget clears the settings and keeps the profiles.
     let cfg = ctx.config().unwrap();
     assert!(cfg.client_id.is_none());
@@ -416,7 +456,7 @@ fn removed_access_asks_for_a_new_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx(dir.path(), &mock, |_| {});
     login(&ctx, "adult1");
-    let c = ctx.contexts(&p()).unwrap().remove(0);
+    let c = contexts(&ctx).remove(0);
     let mut s = stored(&ctx, SELF_PATIENT);
     s.tokens.expires_at = Some(0);
     store(&ctx, &s);
@@ -487,12 +527,7 @@ fn export_stream(
     patient: &str,
     since: Option<&str>,
 ) -> (Vec<serde_json::Value>, Vec<String>) {
-    let c = ctx
-        .contexts(&p())
-        .unwrap()
-        .into_iter()
-        .find(|c| c.id == patient)
-        .unwrap();
+    let c = contexts(ctx).into_iter().find(|c| c.id == patient).unwrap();
     let t = commands::transport().unwrap();
     let live = live(ctx, &c).unwrap();
     let fhir = cerner::fhir::Fhir::new(&t, &live).unwrap();
@@ -680,7 +715,7 @@ fn export_to_a_file_is_for_synthetic_servers_only() {
     let mock = MockOracle::start();
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx(dir.path(), &mock, |_| {});
-    ctx.update_profile(&p(), |s| {
+    ctx.update_settings(&acct1(&ctx), |s| {
         s.upsert(session::Context {
             id: "pat-0001".into(),
             organization: "1000-1".into(),
@@ -1029,14 +1064,41 @@ fn a_revoked_token_is_renewed_once_and_the_export_goes_on() {
     assert!(stored(&ctx, SELF_PATIENT).refused_at.is_none());
 }
 
+/// The token ends partway and nothing renews it (the token endpoint is down): the
+/// export and `documents download --all` stop there after one try, rather than
+/// skip what is left.
+#[test]
+fn a_renewal_that_fails_ends_an_export_and_a_download() {
+    for download in [false, true] {
+        let mock = MockOracle::start();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), &mock, |_| {});
+        login(&ctx, "adult1");
+        let asked = mock.get(|st| st.token_requests);
+        mock.set(|st| st.tokens_end_at = Some("Binary/"));
+        let e = if download {
+            let all = cerner::cli::DocumentsCmd::Download {
+                id: None,
+                all: true,
+                output: dir.path().join("docs"),
+                who: cerner::cli::PatientArgs::default(),
+                range: pk_cli_documents::RangeArgs::default(),
+            };
+            commands::documents::run(&ctx, &all).unwrap_err()
+        } else {
+            export_result(&ctx, SELF_PATIENT).unwrap_err()
+        };
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert_eq!(mock.get(|st| st.token_requests), asked + 1);
+        let binaries =
+            |st: &mock_oracle::State| st.hits.keys().filter(|k| k.starts_with("Binary/")).count();
+        assert_eq!(mock.get(binaries), 0);
+    }
+}
+
 /// An export of `patient` that may fail: the error, if any.
 fn export_result(ctx: &Ctx, patient: &str) -> Result<(), CliError> {
-    let c = ctx
-        .contexts(&p())
-        .unwrap()
-        .into_iter()
-        .find(|c| c.id == patient)
-        .unwrap();
+    let c = contexts(ctx).into_iter().find(|c| c.id == patient).unwrap();
     let t = commands::transport().unwrap();
     let live = live(ctx, &c)?;
     let fhir = cerner::fhir::Fhir::new(&t, &live)?;
@@ -1060,7 +1122,7 @@ fn a_refused_renewal_shows_in_status_and_its_token_is_not_sent_again() {
     let e = export_result(&ctx, SELF_PATIENT).unwrap_err();
     assert_eq!(e.exit_code(), 3, "{e}");
 
-    let c = ctx.contexts(&p()).unwrap().remove(0);
+    let c = contexts(&ctx).remove(0);
     let s = stored(&ctx, SELF_PATIENT);
     assert!(s.refused_at.is_some());
     let row = commands::auth::patient_dto(&c, Some(&s));
@@ -1105,9 +1167,9 @@ fn a_patient_index_naming_another_server_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx(dir.path(), &mock, |_| {});
     login(&ctx, "adult1");
-    let mut c = ctx.contexts(&p()).unwrap().remove(0);
+    let mut c = contexts(&ctx).remove(0);
     c.fhir_base = "https://elsewhere.example.org/api/FHIR/R4".into();
-    ctx.update_profile(&p(), |s| s.upsert(c)).unwrap();
+    ctx.update_settings(&acct1(&ctx), |s| s.upsert(c)).unwrap();
     let hits = mock.get(|st| st.hits.values().sum::<usize>());
     let Err(e) = commands::api::run(
         &ctx,
@@ -1162,7 +1224,7 @@ fn a_401_to_a_token_another_process_replaced_uses_the_new_one_without_a_grant() 
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx(dir.path(), &mock, |_| {});
     login(&ctx, "adult1");
-    let c = ctx.contexts(&p()).unwrap().remove(0);
+    let c = contexts(&ctx).remove(0);
     let held = stored(&ctx, SELF_PATIENT).tokens.access_token.clone();
     let grants = mock.get(|st| st.refresh_grants);
     let live = live(&ctx, &c).unwrap();
@@ -1197,7 +1259,7 @@ fn a_401_with_no_way_to_renew_marks_the_sign_in_refused() {
     login(&ctx, "adult1");
     let s = stored(&ctx, SELF_PATIENT);
     assert!(!s.renewable());
-    let c = ctx.contexts(&p()).unwrap().remove(0);
+    let c = contexts(&ctx).remove(0);
 
     let Err(e) = live(&ctx, &c)
         .unwrap()
@@ -1225,16 +1287,15 @@ fn a_sign_in_that_does_not_read_asks_for_a_new_one_and_logout_removes_it() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx(dir.path(), &mock, |_| {});
     login(&ctx, "adult1");
-    let c = ctx.contexts(&p()).unwrap().remove(0);
-    // An item in another shape under the same account.
-    ctx.vault
-        .write(
-            &cerner::vault::entry_name(&p(), &c.account()).unwrap(),
-            r#"{"version":1,"access_token":"an-old-token","expires_at":0,"patient":"x"}"#,
-        )
-        .unwrap();
+    let c = contexts(&ctx).remove(0);
+    // An entry in another shape under the same account.
+    put_text(
+        &ctx,
+        &c,
+        r#"{"version":1,"access_token":"an-old-token","expires_at":0,"patient":"x"}"#,
+    );
 
-    let held = commands::auth::stored(&ctx, &p(), &c).unwrap();
+    let held = commands::auth::stored(&ctx, &acct1(&ctx), &c).unwrap();
     let row = commands::auth::status_row(&c, &held);
     assert_eq!(row["status"]["authenticated"], false, "{row}");
     assert!(row["status"]["unreadable"].is_string(), "{row}");
@@ -1258,11 +1319,7 @@ fn a_sign_in_that_does_not_read_asks_for_a_new_one_and_logout_removes_it() {
         }),
     )
     .unwrap();
-    assert!(ctx
-        .vault
-        .read(&cerner::vault::entry_name(&p(), &c.account()).unwrap())
-        .unwrap()
-        .is_none());
+    assert!(text(&ctx, &c).is_none());
 }
 
 #[test]
@@ -1285,7 +1342,7 @@ fn an_id_token_without_this_sign_ins_nonce_is_refused_and_nothing_is_stored() {
     assert!(e.to_string().contains("nonce"), "{e}");
     // Refused at the exchange: nothing kept.
     assert_eq!(mock.get(|st| st.nonces), 1);
-    assert!(ctx.contexts(&p()).unwrap().is_empty());
+    assert!(contexts(&ctx).is_empty());
     assert!(sessions(&ctx)
         .load(&session::account(ORG_ID, SELF_PATIENT))
         .unwrap()
@@ -1339,9 +1396,7 @@ fn a_search_page_that_fails_keeps_the_pages_before_it_and_is_one_skip() {
 /// `records export -o <out>` for the signed-in adult, as the command runs
 /// it, short of printing and exiting.
 fn export_dir(ctx: &Ctx, out: &Path) -> commands::records::DirExport {
-    let c = ctx
-        .contexts(&p())
-        .unwrap()
+    let c = contexts(ctx)
         .into_iter()
         .find(|c| c.id == SELF_PATIENT)
         .unwrap();
@@ -1481,7 +1536,7 @@ fn a_token_answer_without_expires_in_lasts_an_hour_and_shows_when() {
         s.tokens.expires_at,
         Some(s.tokens.obtained_at + session::UNSTATED_LIFETIME_SECS)
     );
-    let c = ctx.contexts(&p()).unwrap().pop().unwrap();
+    let c = contexts(&ctx).pop().unwrap();
     let row = commands::auth::patient_dto(&c, Some(&s));
     assert!(row["status"]["expires_at"].is_string(), "{row}");
     assert_eq!(row["status"]["authenticated"], true);
@@ -1540,7 +1595,7 @@ fn a_granted_patient_id_that_is_not_a_fhir_id_is_refused() {
     .unwrap_err();
     assert_eq!(e.exit_code(), 5, "{e}");
     assert!(e.to_string().contains("not a FHIR id"), "{e}");
-    assert!(ctx.contexts(&p()).unwrap().is_empty());
+    assert!(contexts(&ctx).is_empty());
 }
 
 /// References written absolute on this server, or with a `_history`
@@ -1710,7 +1765,7 @@ fn a_sign_in_opens_the_profiles_window_and_closes_it_when_the_answer_arrives() {
     let (o, c) = (opened.clone(), closed.clone());
     ctx.window = Box::new(move |w: &commands::Opening<'_>| {
         o.lock().unwrap().push((
-            w.profile.to_string(),
+            w.profile.name().to_string(),
             w.address.contains("/personas/patient/authorize?"),
         ));
         browser(w.address);
@@ -1720,7 +1775,67 @@ fn a_sign_in_opens_the_profiles_window_and_closes_it_when_the_answer_arrives() {
     login(&ctx, "adult1");
     assert_eq!(*opened.lock().unwrap(), [("acct1".to_string(), true)]);
     assert!(*closed.lock().unwrap(), "the window outlived the sign-in");
-    assert_eq!(ctx.contexts(&p()).unwrap().len(), 1);
+    assert_eq!(contexts(&ctx).len(), 1);
+}
+
+/// `auth logout` in another terminal while an export runs: the export stops at its
+/// next request, though its token is in date, and reads no keychain item to see it.
+#[test]
+fn a_logout_during_an_export_ends_it() {
+    /// Signs out once the stream has the patient.
+    struct SignsOut<'a> {
+        ctx: &'a Ctx,
+        keys: Arc<MemoryKeys>,
+        reads: Option<usize>,
+    }
+    impl std::io::Write for SignsOut<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let patient = String::from_utf8_lossy(b).contains(r#""resourceType":"Patient""#);
+            if self.reads.is_none() && patient {
+                commands::auth::run(self.ctx, &logout()).unwrap();
+                self.reads = Some(self.keys.reads());
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn logout() -> AuthCmd {
+        AuthCmd::Logout(LogoutArgs {
+            org: None,
+            patient: None,
+            forget: false,
+        })
+    }
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(dir.path(), &mock, |_| {});
+    let keys = Arc::new(MemoryKeys::new());
+    ctx.vault = Arc::new(Vault::new(keys.clone(), dir.path().join("vault")));
+    login(&ctx, "adult1");
+    let c = contexts(&ctx).remove(0);
+    let t = commands::transport().unwrap();
+    let live = live(&ctx, &c).unwrap();
+    let fhir = cerner::fhir::Fhir::new(&t, &live).unwrap();
+    let mut out = SignsOut {
+        ctx: &ctx,
+        keys: keys.clone(),
+        reads: None,
+    };
+    let mut w =
+        pk_med_records::RecordsWriter::start(&mut out, &commands::records::header(&c, None))
+            .unwrap();
+    let hits = mock.get(|st| st.hits.values().sum::<usize>());
+    let e = cerner::export::run(&fhir, &mut w, &c.id, None, &|_| {}).unwrap_err();
+    assert_eq!((e.exit_code(), e.reason()), (3, Some(Reason::NoCredential)));
+    drop(w);
+    assert_eq!(out.reads, Some(keys.reads()));
+    assert_eq!(
+        mock.get(|st| st.hits.values().sum::<usize>()),
+        hits + 1,
+        "only the Patient"
+    );
 }
 
 /// `profiles remove` asks first (exit 6 when it cannot), then deletes the
@@ -1734,25 +1849,31 @@ fn profiles_remove_takes_the_sign_ins_and_the_browser_profile_with_it() {
     // The browser profile a sign-in in acct1 would have left, under the
     // test's own root: pk-cli-browser removes it there, never the owner's.
     let root = dir.path().join("data");
-    let kept = root.join("piekstra.cerner").join("browser-profile-acct1");
+    let storage = acct1(&ctx).storage().clone();
+    let kept = root
+        .join("piekstra.cerner")
+        .join(format!("browser-profile-{storage}"));
     std::fs::create_dir_all(&kept).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    assert!(pk_cli_browser::named_profile_exists_in(&root, "cerner", "acct1").unwrap());
+    assert!(pk_cli_browser::named_profile_exists_in(&root, "cerner", &storage).unwrap());
     let forgot: Arc<Mutex<Vec<String>>> = Arc::default();
     let (f, r) = (forgot.clone(), root.clone());
-    ctx.forget_browser = Box::new(move |name: &ProfileName| {
+    ctx.browser_profiles.forget = Box::new(move |name: &StorageName| {
         f.lock().unwrap().push(name.to_string());
-        pk_cli_browser::forget_named_profile_in(&r, "cerner", name.as_str()).map_err(CliError::from)
+        pk_cli_browser::forget_named_profile_in(&r, "cerner", name).map_err(CliError::from)
     });
     login(&ctx, "adult1");
-    let account = ctx.contexts(&p()).unwrap()[0].account();
-    let remove = |force| cerner::cli::ProfilesCmd::Remove {
-        name: p().to_string(),
-        force,
+    let account = contexts(&ctx)[0].account();
+    let was = sessions(&ctx);
+    let remove = |force| {
+        cerner::cli::ProfilesCmd::Shared(ProfilesWithoutAdopt::Remove {
+            name: p().to_string(),
+            force,
+        })
     };
     let e = commands::profiles::run(&ctx, &remove(false)).unwrap_err();
     assert_eq!(e.exit_code(), 6, "{e}");
@@ -1763,12 +1884,14 @@ fn profiles_remove_takes_the_sign_ins_and_the_browser_profile_with_it() {
         "a refused removal removed the browser profile"
     );
     commands::profiles::run(&ctx, &remove(true)).unwrap();
-    assert!(sessions(&ctx).load(&account).unwrap().is_none());
-    assert_eq!(*forgot.lock().unwrap(), ["acct1"]);
+    assert!(was.load(&account).unwrap().is_none());
+    // Once before anything is deleted, and once more under the lock.
+    let forgot = forgot.lock().unwrap();
+    assert!(forgot.iter().all(|f| *f == storage.to_string()) && !forgot.is_empty());
     assert!(!kept.exists());
     assert!(!ctx.config().unwrap().profiles.contains(&p()));
     let e = commands::profiles::run(&ctx, &remove(true)).unwrap_err();
-    assert_eq!(e.exit_code(), 4, "{e}");
+    assert_eq!(e.exit_code(), 2, "{e}");
 }
 
 /// An alias names the tenant for the commands that read a stored sign-in
@@ -1824,5 +1947,464 @@ fn an_alias_reaches_the_stored_sign_in() {
         }),
     )
     .unwrap();
-    assert!(ctx.contexts(&p()).unwrap().is_empty());
+    assert!(contexts(&ctx).is_empty());
+}
+
+// ------------------------------------------------- profiles and the vault
+
+/// `auth login` as the profile, with the stand-in browser.
+fn try_login(ctx: &Ctx, label: &str) -> Result<(), CliError> {
+    commands::auth::run(
+        ctx,
+        &AuthCmd::Login(LoginArgs {
+            org: ORG_ID.into(),
+            label: Some(label.into()),
+            no_browser: false,
+            timeout: 1,
+        }),
+    )
+}
+
+fn logout(ctx: &Ctx, patient: Option<&str>) -> Result<(), CliError> {
+    commands::auth::run(
+        ctx,
+        &AuthCmd::Logout(LogoutArgs {
+            org: None,
+            patient: patient.map(str::to_string),
+            forget: false,
+        }),
+    )
+}
+
+fn profiles(ctx: &Ctx, cmd: ProfilesWithoutAdopt) -> Result<(), CliError> {
+    commands::profiles::run(ctx, &cerner::cli::ProfilesCmd::Shared(cmd))
+}
+
+fn remove(ctx: &Ctx, name: &str) -> Result<(), CliError> {
+    let name = name.into();
+    profiles(ctx, ProfilesWithoutAdopt::Remove { name, force: true })
+}
+
+/// A new process's vault: nothing of the key is remembered.
+fn reopen(ctx: &mut Ctx, dir: &Path, keys: &Arc<MemoryKeys>) {
+    ctx.vault = Arc::new(Vault::new(keys.clone(), dir.join("vault")));
+}
+
+/// The vault's entry files with their bytes.
+fn files(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let all = std::fs::read_dir(dir.join("vault")).into_iter().flatten();
+    let mut all: Vec<_> = all.map(|f| f.unwrap().path()).collect();
+    all.retain(|f| f.extension().is_some_and(|e| e == "pkv"));
+    all.sort();
+    all.into_iter()
+        .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+        .collect()
+}
+
+/// A context over the config, vault and key v0.1.1 wrote
+/// (`fixtures/written-by-v0.1.1.json`), with `keys` as the keychain.
+fn upgraded(dir: &Path, mock: &MockOracle, keys: &Arc<MemoryKeys>) -> Ctx {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let old: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/written-by-v0.1.1.json")).unwrap();
+    let mut ctx = ctx(dir, mock, |_| {});
+    std::fs::write(dir.join("config.json"), old["config"].to_string()).unwrap();
+    std::fs::create_dir_all(dir.join("vault")).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(dir.join("vault").join(file), bytes).unwrap();
+    }
+    let key = Secret::new(old["vault_key"].as_str().unwrap());
+    keys.set("vault-key", &key).unwrap();
+    reopen(&mut ctx, dir, keys);
+    ctx.profile = Some("adult1".into());
+    ctx
+}
+
+/// Which of the profile's patients can be used, as `auth status` has it.
+fn usable(ctx: &Ctx, name: &str) -> Vec<(String, bool)> {
+    let p = signed_in(ctx, name);
+    let row = |c: &session::Context| {
+        let held = commands::auth::stored(ctx, &p, c).unwrap();
+        let row = commands::auth::status_row(c, &held);
+        (c.display(), commands::auth::usable(&row))
+    };
+    contexts_of(ctx, name).iter().map(row).collect()
+}
+
+/// What v0.1.1 stored is read with no new sign-in and no new vault key. A rename
+/// moves nothing, and the config keeps the shape v0.1.1 reads until then. A
+/// profile added under the old name is another one, signed out.
+#[test]
+fn what_an_earlier_release_stored_works_without_a_new_sign_in() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(dir, &mock, &keys);
+    let before = files(dir);
+    assert_eq!(before.len(), 3);
+    let both = [("adult1".to_string(), true), ("child1".to_string(), true)];
+    assert_eq!(usable(&ctx, "adult1"), both);
+    assert_eq!(usable(&ctx, "adult2"), [("adult2".to_string(), true)]);
+    commands::auth::run(&ctx, &AuthCmd::Status).unwrap();
+    let raw = || std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(!raw().contains("storage_name"), "{}", raw());
+
+    let rename = ProfilesWithoutAdopt::Rename {
+        from: "adult1".into(),
+        to: "home".into(),
+    };
+    profiles(&ctx, rename).unwrap();
+    ctx.profile = Some("home".into());
+    assert_eq!(usable(&ctx, "home"), both);
+    assert_eq!(files(dir), before);
+    assert_eq!(keys.writes(), 1, "the key stays the one that was there");
+
+    let name = "adult1".into();
+    profiles(&ctx, ProfilesWithoutAdopt::Add { name }).unwrap();
+    assert!(usable(&ctx, "adult1").is_empty());
+    assert_ne!(signed_in(&ctx, "adult1").storage().as_str(), "adult1");
+    ctx.profile = Some("home".into());
+    logout(&ctx, Some("child1")).unwrap();
+    assert_eq!(usable(&ctx, "home"), [("adult1".to_string(), true)]);
+    assert_eq!(files(dir).len(), 2);
+}
+
+/// A keychain that does not give the vault's key has lost nothing. A sign-in and
+/// the removal of a leftover stop before the window opens, `auth status` and a
+/// read have the error, and nothing changes. `auth logout` and `profiles remove`
+/// read no vault key, and stop only where nothing can be deleted.
+#[test]
+fn a_keychain_that_does_not_give_the_key_stops_with_nothing_changed() {
+    use pk_cli_config::profile::command::ProfileHost;
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(dir, &mock, &keys);
+    ctx.window = Box::new(|_: &commands::Opening<'_>| panic!("the window opened"));
+    ctx.browser = Box::new(|_: &str| panic!("the browser opened"));
+    let before = files(dir);
+    let raw = || std::fs::read_to_string(dir.join("config.json")).unwrap();
+    // The directory and its cache, so that a sign-in gets as far as the vault.
+    ctx.update(|c| c.set("directory_url", &mock.directory_url()))
+        .unwrap();
+    let config = raw();
+    let left = pk_cli_config::profile::leftovers::Leftover {
+        storage_name: StorageName::parse("adult9").unwrap(),
+        entries: 1,
+        browser_profile: true,
+        files: 0,
+    };
+    let refusals = Refusal::ALL.map(Some).into_iter().chain([None]);
+    for (how, code) in refusals.zip([1, 3, 3, 5]) {
+        match how {
+            Some(how) => keys.refuse(how),
+            None => keys.cut_off(),
+        }
+        reopen(&mut ctx, dir, &keys);
+        let expect = |what: &str, r: Result<(), CliError>| {
+            let e = r.err().unwrap_or_else(|| panic!("{what} went through"));
+            assert_eq!(e.exit_code(), code, "{what}: {e}");
+            if how.is_some() {
+                assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{what}: {e}");
+            }
+        };
+        expect("login", try_login(&ctx, "adult1"));
+        expect("status", commands::auth::run(&ctx, &AuthCmd::Status));
+        let who = signed_in(&ctx, "adult1");
+        let c = contexts_of(&ctx, "adult1").remove(0);
+        let live = ctx.live(&commands::transport().unwrap(), &who, &c);
+        expect("a read", live.map(drop));
+        ctx.browser_profiles.forget = Box::new(|_| panic!("the browser profile was touched"));
+        let host = commands::profiles::Host(&ctx);
+        expect("a leftover", host.remove_leftover(&left));
+        ctx.browser_profiles.forget = Box::new(|_| Ok(false));
+        assert_eq!(files(dir), before);
+        assert_eq!(raw(), config);
+        if how.is_none() {
+            expect("logout", logout(&ctx, None));
+            expect("remove", remove(&ctx, "adult1"));
+            assert_eq!(files(dir), before);
+            assert_eq!(raw(), config);
+        }
+    }
+
+    keys.reconnect();
+    keys.refuse(Refusal::Denied);
+    reopen(&mut ctx, dir, &keys);
+    let reads = keys.reads();
+    logout(&ctx, None).unwrap();
+    remove(&ctx, "adult2").unwrap();
+    assert!(files(dir).is_empty());
+    assert!(contexts_of(&ctx, "adult1").is_empty());
+    assert_eq!(keys.reads(), reads, "a dialog");
+}
+
+/// With the vault's key lost, `auth status` and a sign-in say so and name `auth
+/// reset`, which takes every sign-in of every config and needs a yes.
+#[test]
+fn a_lost_vault_key_is_named_and_reset() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(dir, &mock, &keys);
+    let asked = commands::auth::reset_question(&ctx);
+    assert!(!asked.contains("of them"), "{asked}");
+    assert!(asked.contains("again yourself"), "{asked}");
+    keys.forget();
+    reopen(&mut ctx, dir, &keys);
+    ctx.update(|c| c.set("directory_url", &mock.directory_url()))
+        .unwrap();
+    for e in [
+        commands::auth::run(&ctx, &AuthCmd::Status).unwrap_err(),
+        try_login(&ctx, "adult1").unwrap_err(),
+    ] {
+        assert!(e.remedy().unwrap().contains("cerner auth reset"), "{e}");
+    }
+    let reset = |ctx: &Ctx, force| commands::auth::run(ctx, &AuthCmd::Reset { force });
+    assert_eq!(reset(&ctx, false).unwrap_err().exit_code(), 6);
+    assert_eq!(files(dir).len(), 3);
+    reset(&ctx, true).unwrap();
+    assert!(files(dir).is_empty());
+    reopen(&mut ctx, dir, &keys);
+    ctx.update(|c| {
+        c.redirect_port = Some(free_port());
+        Ok(())
+    })
+    .unwrap();
+    login(&ctx, "adult1");
+    assert_eq!(files(dir).len(), 1);
+}
+
+/// A profile removed while its sign-in window was open: nothing of the sign-in is
+/// stored, also when one of its name was added since, and the browser profile the
+/// window made goes.
+#[test]
+fn a_sign_in_stores_nothing_for_a_profile_removed_meanwhile() {
+    use std::sync::Mutex;
+    for added_again in [false, true] {
+        let mock = MockOracle::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(dir.path(), &mock, |_| {});
+        let storage = acct1(&ctx).storage().to_string();
+        let forgot: Arc<Mutex<Vec<String>>> = Arc::default();
+        let f = forgot.clone();
+        ctx.browser_profiles.forget = Box::new(move |name: &StorageName| {
+            f.lock().unwrap().push(name.to_string());
+            Ok(true)
+        });
+        let config = ctx.store.clone();
+        ctx.window = Box::new(move |o: &commands::Opening<'_>| {
+            config.update(|c: &mut Config| {
+                c.profiles.remove(&p());
+                if added_again {
+                    c.profiles.add(p());
+                }
+                Ok(())
+            })?;
+            browser(o.address);
+            Ok(Box::new(()) as commands::Window)
+        });
+        try_login(&ctx, "adult1").unwrap_err();
+        assert!(files(dir.path()).is_empty());
+        assert_eq!(ctx.configured().unwrap().contains(&p()), added_again);
+        if added_again {
+            assert!(contexts(&ctx).is_empty());
+        }
+        assert_eq!(*forgot.lock().unwrap(), [storage]);
+    }
+}
+
+/// A sign-in that could not be stored leaves the profile listing what it listed.
+#[test]
+fn a_sign_in_that_cannot_be_stored_lists_no_patient() {
+    for signed_in_before in [false, true] {
+        let mock = MockOracle::start();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut ctx = ctx(dir, &mock, |_| {});
+        if signed_in_before {
+            login(&ctx, "adult1");
+        }
+        let before = contexts(&ctx);
+        // A directory is in the entry's place by the time the session is written.
+        let scratch = Vault::new(MemoryKeys::new(), dir.join("scratch").join("vault"));
+        let account = session::account(ORG_ID, SELF_PATIENT);
+        let entry = sessions(&ctx).entry_name(&account).unwrap();
+        scratch.put(&entry, &Secret::new("x")).unwrap();
+        let file = files(&dir.join("scratch"))[0]
+            .0
+            .file_name()
+            .unwrap()
+            .to_owned();
+        let place = dir.join("vault").join(file);
+        ctx.window = Box::new(move |o: &commands::Opening<'_>| {
+            assert_eq!(std::fs::remove_file(&place).is_ok(), signed_in_before);
+            std::fs::create_dir_all(place.join("in-the-way")).unwrap();
+            browser(o.address);
+            Ok(Box::new(()) as commands::Window)
+        });
+        try_login(&ctx, "new").unwrap_err();
+        assert_eq!(contexts(&ctx), before);
+    }
+}
+
+/// A sign-in that held the lock had listed its patient when the logout's first
+/// pass ran, and stores the session after it: the second pass takes that too.
+#[test]
+fn a_logout_during_a_sign_in_leaves_nothing() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx1 = ctx(dir.path(), &mock, |_| {});
+    login(&ctx1, "adult1");
+    let c = contexts(&ctx1).remove(0);
+    let kept = text(&ctx1, &c).unwrap();
+    let (ready, waits) = std::sync::mpsc::channel();
+    let lock = dir.path().join("token-refresh.lock");
+    let (store, dir2, entry) = (
+        ctx1.store.clone(),
+        dir.path().to_path_buf(),
+        sessions(&ctx1).entry_name(&c.account()).unwrap(),
+    );
+    let vault = ctx1.vault.clone();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            RefreshLock::at(lock)
+                .hold(|| {
+                    ready.send(()).unwrap();
+                    let listed = || {
+                        let c: Config = store.load().unwrap();
+                        let s: session::ProfileSettings = c.profiles.settings(&p()).unwrap();
+                        !s.contexts.is_empty()
+                    };
+                    // A logout that fails, or does not clear the profile, ends the
+                    // test here rather than hang it.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while listed() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the logout never cleared the profile"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert!(files(&dir2).is_empty());
+                    vault.put(&entry, &Secret::new(kept))
+                })
+                .unwrap();
+        });
+        waits.recv().unwrap();
+        logout(&ctx1, None).unwrap();
+    });
+    assert!(contexts(&ctx1).is_empty());
+    assert!(files(dir.path()).is_empty(), "the sign-in stayed");
+}
+
+/// An entry that does not read, and one a newer cerner stored, are in their own
+/// row: the other patients of the profile show. A sign-in does not replace the
+/// newer one.
+#[test]
+fn an_entry_that_does_not_read_is_named_in_its_row() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = upgraded(dir.path(), &mock, &Arc::new(MemoryKeys::new()));
+    let p = signed_in(&ctx, "adult1");
+    let c = contexts_of(&ctx, "adult1").remove(0);
+    let entry = ctx.sessions(&p).entry_name(&c.account()).unwrap();
+    ctx.window = Box::new(|_: &commands::Opening<'_>| panic!("the window opened"));
+    ctx.update(|c| c.set("directory_url", &mock.directory_url()))
+        .unwrap();
+    for (text, says) in [
+        ("not-a-session", "auth login --profile adult1"),
+        (r#"{"format":99,"keys":[]}"#, "self-update"),
+    ] {
+        ctx.vault.put(&entry, &Secret::new(text)).unwrap();
+        let held = commands::auth::stored(&ctx, &p, &c).unwrap();
+        let commands::auth::Stored::Unreadable(e) = &held else {
+            panic!("{text} read");
+        };
+        assert!(e.remedy().unwrap().contains(says), "{e}");
+        let row = commands::auth::status_row(&c, &held);
+        assert_eq!(row["credential_in_keychain"], true);
+        assert!(!row.to_string().contains(text), "{row}");
+        assert_eq!(usable(&ctx, "adult1")[1], ("child1".to_string(), true));
+        commands::auth::run(&ctx, &AuthCmd::Status).unwrap();
+    }
+    let e = try_login(&ctx, "adult1").unwrap_err();
+    assert!(e.remedy().unwrap().contains("self-update"), "{e}");
+    assert_eq!(
+        ctx.vault.get(&entry).unwrap().unwrap().expose(),
+        r#"{"format":99,"keys":[]}"#
+    );
+}
+
+/// A sign-in whose config write never came has no patient listed for it. `profiles
+/// remove` takes it too when the vault reads without a dialog; else it stays and
+/// `profiles leftovers` has it.
+#[test]
+fn a_removed_profile_leaves_no_sign_in_behind() {
+    use pk_cli_config::profile::command::ProfileHost;
+    let mock = MockOracle::start();
+    for dialog in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let keys = Arc::new(MemoryKeys::new());
+        let mut ctx = upgraded(dir, &mock, &keys);
+        ctx.vault
+            .put("adult1/9000-1/eOrphan", &Secret::new("{}"))
+            .unwrap();
+        reopen(&mut ctx, dir, &keys);
+        if dialog {
+            keys.refuse(Refusal::Denied);
+        }
+        remove(&ctx, "adult1").unwrap();
+        assert_eq!(files(dir).len(), if dialog { 2 } else { 1 });
+        if dialog {
+            keys.reconnect();
+            let asked = commands::auth::reset_question(&ctx);
+            assert!(asked.contains("1 of them of no profile"), "{asked}");
+            let left = pk_cli_config::profile::leftovers::Leftover {
+                storage_name: StorageName::parse("adult1").unwrap(),
+                entries: 1,
+                browser_profile: false,
+                files: 0,
+            };
+            commands::profiles::Host(&ctx)
+                .remove_leftover(&left)
+                .unwrap();
+            assert_eq!(files(dir).len(), 1);
+        }
+        assert_eq!(usable(&ctx, "adult2"), [("adult2".to_string(), true)]);
+    }
+}
+
+/// Settings that do not read name no patient, so the removal needs the vault's
+/// key: not given, the browser profile and the sign-ins stay.
+#[test]
+fn a_profile_with_settings_that_do_not_read_is_removed_whole_or_not_at_all() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(dir, &mock, &keys);
+    let config = dir.join("config.json");
+    let mut c: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["profiles"]["adult1"]["contexts"] = "not a list".into();
+    std::fs::write(&config, c.to_string()).unwrap();
+    keys.refuse(Refusal::Denied);
+    reopen(&mut ctx, dir, &keys);
+    ctx.browser_profiles.forget = Box::new(|_| panic!("the browser profile was touched"));
+    let e = remove(&ctx, "adult1").unwrap_err();
+    assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{e}");
+    assert_eq!(files(dir).len(), 3);
+
+    keys.reconnect();
+    ctx.browser_profiles.forget = Box::new(|_| Ok(false));
+    remove(&ctx, "adult1").unwrap();
+    assert_eq!(files(dir).len(), 1);
+    let adult1 = ProfileName::parse("adult1").unwrap();
+    assert!(!ctx.configured().unwrap().contains(&adult1));
 }

@@ -1,39 +1,52 @@
-//! `cerner profiles list|add|remove`: the logins this install signs in as.
-//! A profile is one patient-portal account at one health system; its patient
-//! contexts are in its config settings and its sign-ins in the vault, under
-//! `<profile>/<organization>/<patient>`.
+//! `cerner profiles`: the logins this install signs in as. A profile is one
+//! patient-portal account at one health system. The commands are cli-common's.
+//! A profile's patient contexts are in its config settings; its sign-ins in the
+//! vault and its browser profile go by its storage name.
 
-use pk_cli_config::profile::ProfileName;
-use pk_cli_core::{confirm, output, CliError};
-use pk_med_smart::{ProfileSessions, SessionStore};
-use serde_json::{json, Value};
+use std::cell::Cell;
 
-use super::{to_json, Ctx, BIN};
+use pk_cli_auth::profile::{remove_vault_leftover, remove_with_browser, vault_leftovers};
+use pk_cli_auth::vault::KeyState;
+use pk_cli_config::profile::command::{
+    run_without_adopt, update_in, Change, DropEntry, ProfileHost, ProfilesWithoutAdopt,
+};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_core::{output, CliError};
+use pk_med_smart::SessionStore;
+use serde_json::json;
+
+use super::{Ctx, BIN};
 use crate::cli::ProfilesCmd;
+use crate::config::Config;
 use crate::session::ProfileSettings;
+use crate::vault::{count, lost_key, sweep};
 
 pub fn run(ctx: &Ctx, cmd: &ProfilesCmd) -> Result<(), CliError> {
     match cmd {
-        ProfilesCmd::List => list(ctx),
-        ProfilesCmd::Add { name } => add(ctx, name),
-        ProfilesCmd::Remove { name, force } => remove(ctx, name, *force),
+        ProfilesCmd::Shared(ProfilesWithoutAdopt::List) if !ctx.json() => list(ctx),
+        ProfilesCmd::Shared(cmd) => {
+            if matches!(
+                cmd,
+                ProfilesWithoutAdopt::Remove { .. } | ProfilesWithoutAdopt::Leftovers(_)
+            ) {
+                ctx.note_vault();
+            }
+            run_without_adopt(cmd, &Host(ctx), &ctx.common)
+        }
     }
 }
 
+/// `profiles list` at a terminal; `--json` is the family's profile-list/v1.
 fn list(ctx: &Ctx) -> Result<(), CliError> {
-    let cfg = ctx.config()?;
-    let list = cfg.profiles.list();
-    if ctx.json() {
-        output::json(&to_json(&list)?);
-        return Ok(());
-    }
-    if list.profiles.is_empty() {
+    let profiles = ctx.configured()?;
+    if profiles.is_empty() {
         println!("No profiles: `{BIN} profiles add <NAME>`, one per patient-portal account");
         return Ok(());
     }
     let mut rows = Vec::new();
-    for name in cfg.profiles.names() {
-        let settings: ProfileSettings = cfg.profiles.settings(name)?;
+    for name in profiles.names() {
+        let settings: ProfileSettings = profiles.settings(name)?;
         let mut orgs: Vec<&str> = settings
             .contexts
             .iter()
@@ -50,79 +63,96 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     Ok(())
 }
 
-fn add(ctx: &Ctx, name: &str) -> Result<(), CliError> {
-    let name = ProfileName::parse(name)?;
-    let mut cfg = ctx.config()?;
-    let added = cfg.profiles.add(name.clone());
-    if added {
-        ctx.store.save(&cfg)?;
+/// What cli-common's `profiles` commands ask of cerner.
+pub struct Host<'a>(pub &'a Ctx);
+
+impl ProfileHost for Host<'_> {
+    type Help = crate::cli::Help;
+    fn bin(&self) -> &str {
+        BIN
     }
-    output::emit(
-        ctx.json(),
-        "profile-add",
-        json!({ "profile": name.as_str(), "added": added }),
-        |_| {
-            if added {
-                println!("Added profile {name}. Sign in: `{BIN} auth login --profile {name} --org <ORG>`");
-            } else {
-                println!("Profile {name} is already configured");
+    fn load(&self) -> Result<Profiles, CliError> {
+        self.0.configured()
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        self.update(&mut |now| {
+            *now = profiles.clone();
+            Ok(())
+        })
+    }
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(&self.0.store, |c: &mut Config| &mut c.profiles, change)
+    }
+
+    /// Whatever can refuse does so first, with everything in place: the
+    /// keychain, and a Chrome open on the browser profile.
+    /// The sign-ins its settings list go by their names, which needs no key, and
+    /// any other of the profile when the key is at hand without a dialog. Settings
+    /// that do not read name no sign-in: then the key is needed.
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        let ctx = self.0;
+        let check = || match ctx.current(gone) {
+            Ok(_) => ctx.vault.reachable(),
+            Err(_) => read_key(ctx),
+        };
+        let swept = Cell::new(true);
+        let delete = || match ctx.current(gone) {
+            // Another removal took the profile, and its sign-ins with it.
+            Ok(None) => Ok(()),
+            Ok(Some((_, s))) => {
+                let sessions = ctx.sessions(gone);
+                for c in &s.contexts {
+                    sessions.delete(&c.account())?;
+                }
+                swept.set(sweep(&ctx.vault, gone)?);
+                Ok(())
             }
-        },
-    );
-    Ok(())
+            Err(_) => ctx.vault.remove_owned(gone).map(drop).map_err(lost_key),
+        };
+        remove_with_browser(
+            &ctx.lock,
+            gone,
+            check,
+            &ctx.browser_profiles.forget,
+            delete,
+            drop_entry,
+        )?;
+        if !swept.get() && count(&ctx.vault) > 0 {
+            ctx.note(format!(
+                "Only the sign-ins the profile lists were looked for: `{BIN} profiles leftovers` \
+                 lists any other kept under `{}`",
+                gone.storage()
+            ));
+        }
+        Ok(())
+    }
+
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        vault_leftovers(&self.0.vault, args, &[], found).map_err(lost_key)?;
+        for storage in (self.0.browser_profiles.kept)()? {
+            found.browser_profile(storage);
+        }
+        Ok(())
+    }
+
+    /// The steps that can refuse come first, with everything then left in
+    /// place: the keychain, then the browser profile (a Chrome open on it).
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        let ctx = self.0;
+        if left.entries > 0 {
+            read_key(ctx)?;
+        }
+        (ctx.browser_profiles.forget)(&left.storage_name)?;
+        let removed = ctx.lock.forget(|| remove_vault_leftover(&ctx.vault, left));
+        removed.map(drop).map_err(lost_key)
+    }
 }
 
-/// The profile's sign-ins, its browser profile, then the profile itself.
-/// Asks first unless `--force`; exit 6 when it cannot ask.
-fn remove(ctx: &Ctx, name: &str, force: bool) -> Result<(), CliError> {
-    let name = ProfileName::parse(name)?;
-    let cfg = ctx.config()?;
-    if !cfg.profiles.contains(&name) {
-        return Err(CliError::NotFound(format!("no profile `{name}`"))
-            .with_remedy(format!("`{BIN} profiles list` shows the configured ones")));
+/// The vault's key, which what is asked next needs: lost or not given, nothing
+/// changes.
+fn read_key(ctx: &Ctx) -> Result<(), CliError> {
+    match ctx.vault.read_key()? {
+        KeyState::Lost(e) => Err(lost_key(e)),
+        KeyState::NoEntries | KeyState::Read => Ok(()),
     }
-    ctx.note_vault();
-    confirm::gate(
-        &ctx.common,
-        force,
-        &format!("Remove profile {name}, its sign-ins and its browser profile?"),
-    )?;
-    let contexts = ctx.contexts(&name)?;
-    let deleted = ctx.lock.forget(|| match ctx.vault.shared() {
-        Some(vault) => ProfileSessions::new(vault, name.clone()).delete_all(),
-        None => {
-            let sessions = ctx.sessions(&name);
-            let mut n = 0;
-            for c in &contexts {
-                n += usize::from(sessions.delete(&c.account())?);
-            }
-            Ok(n)
-        }
-    })?;
-    let browser = (ctx.forget_browser)(&name)?;
-    let mut cfg = ctx.config()?;
-    cfg.profiles.remove(&name);
-    ctx.store.save(&cfg)?;
-    output::emit(
-        ctx.json(),
-        "profile-remove",
-        json!({
-            "profile": name.as_str(),
-            "sign_ins_deleted": deleted,
-            "browser_profile_removed": browser,
-        }),
-        |p| {
-            println!(
-                "Removed profile {name}: {} sign-in{} deleted{}",
-                deleted,
-                if deleted == 1 { "" } else { "s" },
-                if p["browser_profile_removed"] == Value::Bool(true) {
-                    ", browser profile removed"
-                } else {
-                    ""
-                }
-            )
-        },
-    );
-    Ok(())
 }

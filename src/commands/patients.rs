@@ -9,11 +9,12 @@ use crate::cli::PatientsCmd;
 
 pub fn run(ctx: &Ctx, cmd: &PatientsCmd) -> Result<(), CliError> {
     let PatientsCmd::List { status } = cmd;
-    let profile = ctx.profile_name()?;
+    let (signed_in, settings) = ctx.profile()?;
+    let profile = signed_in.name();
     let mut items = Vec::new();
-    for c in ctx.contexts(&profile)? {
+    for c in settings.contexts {
         let v = if *status {
-            let held = stored(ctx, &profile, &c)?;
+            let held = stored(ctx, &signed_in, &c)?;
             let mut v = status_row(&c, &held);
             if let Stored::Missing = held {
                 v["status"] = json!({ "authenticated": false });

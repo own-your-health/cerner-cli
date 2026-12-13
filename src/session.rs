@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use pk_cli_auth::oauth::{ClientAuth, OAuthClient};
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 use pk_cli_config::profile::ProfileName;
 use pk_cli_core::transport::Transport;
 use pk_cli_core::{CliError, Reason};
@@ -81,6 +81,11 @@ impl ProfileSettings {
     pub fn remove(&mut self, organization: &str, patient: &str) {
         self.contexts
             .retain(|c| !(c.organization == organization && c.id == patient));
+    }
+
+    /// The row of `ctx`'s organization and patient.
+    pub fn find(&self, ctx: &Context) -> Option<&Context> {
+        self.contexts.iter().find(|c| c.account() == ctx.account())
     }
 }
 
@@ -200,12 +205,12 @@ pub fn login_command(profile: &ProfileName, ctx: &Context) -> String {
     )
 }
 
-/// The stored session for `ctx`, or exit 3 when the vault holds none.
+/// The stored session for `ctx`, or exit 3 when the vault holds none. One that
+/// never reads names this context's sign-in; a keychain that did not give the
+/// key, or a lost key, keeps its own error.
 pub fn load(sessions: &Sessions, ctx: &Context) -> Result<SmartSession, CliError> {
     let stored = sessions.load(&ctx.account()).map_err(|e| {
-        if e.reason() == Some(Reason::CredentialUnreadable)
-            && e.remedy() != Some(crate::vault::UPDATE_REMEDY)
-        {
+        if e.is_auth() && e.reason() == Some(Reason::CredentialUnreadable) && !e.key_not_given() {
             CliError::Auth(e.message().to_string())
                 .because(Reason::CredentialUnreadable)
                 .with_remedy(format!(
@@ -297,6 +302,9 @@ struct Inner<T> {
     client: ClientAuth,
     context: Context,
     fhir_base: String,
+    /// The session as this run has it: read at the start, then renewed. Each
+    /// renewal is held against it, so the run stays with its patient.
+    session: Mutex<SmartSession>,
     /// The token renewed after a 401, so a 401 to it too ends the sign-in.
     reissued: Mutex<Option<String>>,
     /// The token the source last handed out; `None` after it failed.
@@ -345,6 +353,7 @@ impl<T: Transport + Clone + Send + Sync + 'static> Live<T> {
                 client: ClientAuth::public(stored.client_id.clone()),
                 context: context.clone(),
                 fhir_base: stored.fhir_base.clone(),
+                session: Mutex::new(stored),
                 reissued: Mutex::new(None),
                 last_sent: Mutex::new(None),
                 note,
@@ -393,9 +402,14 @@ impl<T: Transport + Clone + Send + Sync + 'static> Live<T> {
     /// The stored session with a usable token, renewed first when it is due
     /// or was refused.
     pub fn fresh(&self) -> Result<SmartSession, CliError> {
-        let account = self.inner.context.account();
-        self.with_renewer(|r| r.fresh(&account, unix_now()))
-            .map_err(|e| self.explain(e))
+        let have = held(&self.inner.session);
+        // A refusal recorded on the stored session is tried again, as a command
+        // that starts does.
+        let now = self
+            .with_renewer(|r| r.keep_fresh(&have, unix_now()))
+            .map_err(|e| self.explain(e))?;
+        put(&self.inner.session, now.clone());
+        Ok(now)
     }
 
     /// A new token after the organization answered 401 to `refused`, under
@@ -406,10 +420,13 @@ impl<T: Transport + Clone + Send + Sync + 'static> Live<T> {
         if held(&self.inner.reissued).as_deref() == Some(refused) {
             return Err(self.refuse(refused));
         }
-        let account = self.inner.context.account();
+        // The session the refused token was of; this run may have renewed since.
+        let mut have = held(&self.inner.session);
+        have.tokens.access_token = refused.to_string();
         let renewed = self
-            .with_renewer(|r| r.after_refusal(&account, refused, unix_now()))
+            .with_renewer(|r| r.after_refusal(&have, unix_now()))
             .map_err(|e| self.explain(e))?;
+        put(&self.inner.session, renewed.clone());
         put(
             &self.inner.reissued,
             Some(renewed.tokens.access_token.clone()),
@@ -421,7 +438,8 @@ impl<T: Transport + Clone + Send + Sync + 'static> Live<T> {
         Ok(renewed)
     }
 
-    /// The token source for `pk_med_fhir::FhirClient::bearer_with`.
+    /// The token source for `pk_med_fhir::FhirClient::bearer_with`, whose first
+    /// error ends the run.
     pub fn token(&self, refused: Option<&Secret>) -> Result<Secret, CliError> {
         let session = match refused {
             None => self.fresh(),
@@ -450,6 +468,8 @@ impl<T: Transport + Clone + Send + Sync + 'static> Live<T> {
         let inner = &*self.inner;
         let ctx = &inner.context;
         let marked = inner.lock.renew(
+            // The entry is this patient's at this organization.
+            Renewing::KeyNamesTheAccount,
             || load(&inner.sessions, ctx),
             |latest| latest.refused_at.is_none() && latest.tokens.access_token == token,
             |latest| {

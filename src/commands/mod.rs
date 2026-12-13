@@ -1,5 +1,5 @@
 //! Command implementations. `main` builds a [`Ctx`] and dispatches; the
-//! tests build one over an in-memory vault, a scratch lock and cache, and a
+//! tests build one over a vault with an in-memory key, a scratch lock and cache, and a
 //! stand-in browser and window.
 
 pub mod api;
@@ -16,15 +16,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_auth::vault::Vault;
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_http::BlockingTransport;
 use pk_cli_secrets::CredentialStore;
+use pk_med_records::{require_profile, EarlierSignIns};
 
 use crate::config::Config;
 use crate::session::{Context, ProfileSettings};
-use crate::vault::{Sessions, Vault};
+use crate::vault::Sessions;
 
 pub const BIN: &str = "cerner";
 pub const REPO: &str = "own-your-health/cerner-cli";
@@ -32,18 +34,15 @@ pub const REPO: &str = "own-your-health/cerner-cli";
 /// Names the Keychain service a run uses instead of `piekstra.cerner`. For
 /// the test suite and for dogfooding error paths: a service that holds
 /// nothing reads as signed out without a Keychain prompt. The vault's
-/// entries move with it, to `vault.<service>/` beside the config file, so
-/// such a run never reads the real vault's files either, and `profiles
-/// remove` leaves browser profiles alone.
+/// entries move with it, to `vault/<service>/` beside the config file, so
+/// such a run never reads the real vault's files either, and no browser
+/// profile is listed or removed.
 pub const KEYCHAIN_SERVICE_ENV: &str = "CERNER_KEYCHAIN_SERVICE";
-
-/// The environment's `--profile`.
-pub const PROFILE_ENV: &str = "CERNER_PROFILE";
 
 /// What a sign-in's window opens: the sign-in's address, in the profile's
 /// own browser profile.
 pub struct Opening<'a> {
-    pub profile: &'a ProfileName,
+    pub profile: &'a StoredProfile,
     /// The sign-in's address: the tenant's authorize address.
     pub address: &'a str,
 }
@@ -54,21 +53,27 @@ pub type Window = Box<dyn std::any::Any>;
 /// Opens a sign-in's window.
 pub type OpenWindow = Box<dyn Fn(&Opening<'_>) -> Result<Window, CliError>>;
 
-/// Removes a profile's browser profile; whether there was one.
-pub type ForgetBrowser = Box<dyn Fn(&ProfileName) -> Result<bool, CliError>>;
+/// Removes the browser profile kept under a storage name; whether there was
+/// one.
+pub type ForgetBrowser = Box<dyn Fn(&StorageName) -> Result<bool, CliError>>;
+
+/// The browser profiles sign-ins keep: the owner's, or a test's.
+pub struct BrowserProfiles {
+    pub forget: ForgetBrowser,
+    /// The storage names one is kept under.
+    pub kept: Box<dyn Fn() -> Result<Vec<StorageName>, CliError>>,
+}
 
 pub struct Ctx {
     pub common: CommonArgs,
     /// `--profile`, before it is checked against the config.
     pub profile: Option<String>,
-    pub store: ConfigStore,
+    pub store: Arc<ConfigStore>,
     /// Where sign-ins are kept: the CLI's vault.
-    pub vault: Arc<dyn Vault>,
+    pub vault: Arc<Vault>,
     pub lock: RefreshLock,
     pub cache_dir: PathBuf,
-    /// Removes a profile's browser profile; whether there was one. A test's
-    /// removes one under its own directory, never the owner's.
-    pub forget_browser: ForgetBrowser,
+    pub browser_profiles: BrowserProfiles,
     /// Opens a sign-in in the profile's own Chrome window.
     pub window: OpenWindow,
     /// Opens an address in the default browser, when the window cannot
@@ -90,16 +95,17 @@ impl Ctx {
         profile: Option<String>,
     ) -> Result<Self, CliError> {
         let store = ConfigStore::new(BIN).with_override(config);
-        let vault = match test_service() {
+        let (vault, lock) = match test_service() {
             Some(service) => {
                 let path = store.path()?;
                 let dir = path.parent().unwrap_or(std::path::Path::new("."));
-                pk_cli_auth::vault::Vault::new(
-                    CredentialStore::new(service.clone()),
-                    dir.join(format!("vault.{service}")),
+                let entries = dir.join("vault").join(&service);
+                (
+                    Vault::new(CredentialStore::new(service), entries),
+                    RefreshLock::at(dir.join("token-refresh.lock")),
                 )
             }
-            None => pk_cli_auth::vault::Vault::for_binary(BIN)?,
+            None => (Vault::for_binary(BIN)?, RefreshLock::for_binary(BIN)?),
         };
         let vault_note = match test_service() {
             Some(_) => None,
@@ -108,20 +114,26 @@ impl Ctx {
         Ok(Ctx {
             common,
             profile,
-            store,
+            store: Arc::new(store),
             vault: Arc::new(vault),
-            lock: RefreshLock::for_binary(BIN)?,
+            lock,
             cache_dir: crate::orgs::cache_dir()?,
-            // A test-service run never removes a real browser profile.
-            forget_browser: if test_service().is_some() {
-                Box::new(|_: &ProfileName| Ok(false))
+            // A test-service run never lists or removes a real browser profile.
+            browser_profiles: if test_service().is_some() {
+                BrowserProfiles {
+                    forget: Box::new(|_: &StorageName| Ok(false)),
+                    kept: Box::new(|| Ok(Vec::new())),
+                }
             } else {
-                Box::new(|p: &ProfileName| {
-                    pk_cli_browser::forget_named_profile(BIN, p.as_str()).map_err(CliError::from)
-                })
+                BrowserProfiles {
+                    forget: Box::new(|storage: &StorageName| {
+                        pk_cli_browser::forget_named_profile(BIN, storage).map_err(CliError::from)
+                    }),
+                    kept: Box::new(|| pk_cli_browser::named_profiles(BIN).map_err(CliError::from)),
+                }
             },
             window: Box::new(|o: &Opening<'_>| {
-                pk_med_smart::SignInWindow::open_at(BIN, o.profile, o.address, &[])
+                pk_med_smart::SignInWindow::open_at(BIN, o.profile.storage(), o.address, &[])
                     .map(|w| Box::new(w) as Window)
             }),
             browser: Box::new(crate::browser::open_browser),
@@ -137,38 +149,65 @@ impl Ctx {
         self.store.load()
     }
 
-    /// The profile this command runs as: `--profile`, else
-    /// `CERNER_PROFILE`, configured. Missing or unknown is exit 2, before
-    /// any Keychain read or request.
-    pub fn profile_name(&self) -> Result<ProfileName, CliError> {
-        let cfg = self.config()?;
-        let p = profile::resolve(self.profile.as_deref(), PROFILE_ENV, &cfg.profiles, BIN)?;
-        self.note_vault();
-        Ok(p)
-    }
-
-    /// `p`'s patient contexts.
-    pub fn contexts(&self, p: &ProfileName) -> Result<Vec<Context>, CliError> {
-        let settings: ProfileSettings = self.config()?.profiles.settings(p)?;
-        Ok(settings.contexts)
-    }
-
-    /// Change `p`'s settings and save the config.
-    pub fn update_profile(
+    /// Change the config as it is now and write it, as one step no other
+    /// cerner comes between.
+    pub fn update<T>(
         &self,
-        p: &ProfileName,
+        change: impl FnOnce(&mut Config) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        self.store.update(change)
+    }
+
+    /// The profiles in the config as it is now.
+    pub fn configured(&self) -> Result<Profiles, CliError> {
+        Ok(self.config()?.profiles)
+    }
+
+    /// The profile this command runs as, and its settings: `--profile`, which
+    /// must be given and configured (exit 2), before any Keychain read or
+    /// request. There is no default.
+    pub fn profile(&self) -> Result<(StoredProfile, ProfileSettings), CliError> {
+        let profiles = self.configured()?;
+        let given = self.profile.as_deref();
+        let p = require_profile(given, &profiles, BIN, EarlierSignIns::Never)?;
+        self.note_vault();
+        let s = profiles.settings(p.name())?;
+        Ok((p, s))
+    }
+
+    /// `p` as the config has it now, whatever it was renamed to, and its
+    /// settings; `None` once it was removed, also when a profile of the same
+    /// name was added since.
+    pub fn current(
+        &self,
+        p: &StoredProfile,
+    ) -> Result<Option<(ProfileName, ProfileSettings)>, CliError> {
+        let profiles = self.configured()?;
+        let Ok(name) = profiles.holder(p) else {
+            return Ok(None);
+        };
+        let s = profiles.settings(&name)?;
+        Ok(Some((name, s)))
+    }
+
+    /// Change `p`'s settings, whatever it was renamed to; an error once it was
+    /// removed.
+    pub fn update_settings(
+        &self,
+        p: &StoredProfile,
         change: impl FnOnce(&mut ProfileSettings),
     ) -> Result<(), CliError> {
-        let mut cfg = self.config()?;
-        let mut settings: ProfileSettings = cfg.profiles.settings(p)?;
-        change(&mut settings);
-        cfg.profiles.set_settings(p, &settings)?;
-        self.store.save(&cfg)
+        self.update(|cfg| {
+            let name = cfg.profiles.holder(p)?;
+            let mut s: ProfileSettings = cfg.profiles.settings(&name)?;
+            change(&mut s);
+            cfg.profiles.set_settings(&name, &s)
+        })
     }
 
     /// `p`'s sign-ins in the vault.
-    pub fn sessions(&self, p: &ProfileName) -> Sessions {
-        Sessions::new(self.vault.clone(), p.clone())
+    pub fn sessions(&self, p: &StoredProfile) -> Sessions {
+        Sessions::new(self.vault.clone(), p.clone(), self.store.clone())
     }
 
     /// The signed-in patient `who` names in the command's profile (the
@@ -176,26 +215,31 @@ impl Ctx {
     pub fn signed_in(
         &self,
         who: &crate::cli::PatientArgs,
-    ) -> Result<(ProfileName, Context), CliError> {
-        let p = self.profile_name()?;
-        let contexts = self.contexts(&p)?;
+    ) -> Result<(StoredProfile, Context), CliError> {
+        let (p, s) = self.profile()?;
         let org = match &who.org {
             Some(o) => Some(self.org_alias(o)?),
             None => None,
         };
         if let (Some(typed), Some(tenant)) = (&who.org, &org) {
-            if typed != tenant && !contexts.iter().any(|c| &c.organization == tenant) {
+            if typed != tenant && !s.contexts.iter().any(|c| &c.organization == tenant) {
                 return Err(CliError::Auth(format!(
                     "no patient is signed in at `{typed}` (an alias for tenant {tenant})"
                 ))
                 .with_remedy(format!(
-                    "run `{BIN} auth login --profile {p} --org {typed} --label <WHO>`, or \
-                     check the alias with `{BIN} orgs aliases`"
+                    "run `{BIN} auth login --profile {} --org {typed} --label <WHO>`, or \
+                     check the alias with `{BIN} orgs aliases`",
+                    p.name()
                 )));
             }
         }
-        let c =
-            crate::session::pick(&p, &contexts, who.patient.as_deref(), org.as_deref())?.clone();
+        let c = crate::session::pick(
+            p.name(),
+            &s.contexts,
+            who.patient.as_deref(),
+            org.as_deref(),
+        )?
+        .clone();
         Ok((p, c))
     }
 
@@ -238,7 +282,7 @@ impl Ctx {
     pub fn live(
         &self,
         t: &BlockingTransport,
-        p: &ProfileName,
+        p: &StoredProfile,
         c: &Context,
     ) -> Result<crate::session::Live<BlockingTransport>, CliError> {
         crate::session::Live::start(
@@ -259,7 +303,7 @@ pub fn vault_note(config: &std::path::Path, vault: &std::path::Path) -> Option<S
         format!(
             "note: {} is not beside this computer's vault: its profiles' sign-ins are in {} and \
              their browser profiles in the user's data directory, shared with any config file \
-             that names the same profile",
+             that has the same profile",
             config.display(),
             vault.display()
         )
