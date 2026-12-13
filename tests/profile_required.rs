@@ -49,7 +49,8 @@ fn commands() -> Commands {
             ("info", &[], Nothing),
         ],
     )
-    // `auth status` of a profile with no patient does not open the vault.
+    // `profiles leftovers` lists the vault's entries: in the tests' sandbox, whose
+    // vault is a plain file, it is the command that shows that trap springs.
     .reads_a_sign_in(&["profiles", "leftovers"])
 }
 

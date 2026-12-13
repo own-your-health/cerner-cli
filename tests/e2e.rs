@@ -2280,7 +2280,14 @@ fn a_logout_during_a_sign_in_leaves_nothing() {
                         let s: session::ProfileSettings = c.profiles.settings(&p()).unwrap();
                         !s.contexts.is_empty()
                     };
+                    // A logout that fails, or does not clear the profile, ends the
+                    // test here rather than hang it.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     while listed() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the logout never cleared the profile"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     assert!(files(&dir2).is_empty());

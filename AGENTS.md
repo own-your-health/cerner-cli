@@ -89,6 +89,9 @@ Medical records are the most sensitive data a household has.
   network. There is no default, and nothing else names one. `main` refuses the
   flag for the others (`Command::without_profile`).
   `tests/profile_required.rs` has every command; add a new one there.
+- A patient listed with no stored sign-in (`status.stored` is false) is what a
+  sign-in cut off between those two writes, or an `auth reset`, leaves: `auth
+  login` mends it, and nothing in the vault is left that no patient names.
 - Every write and removal of a sign-in holds the refresh lock, and checks there
   that the profile is still configured. The patient goes into the config before
   its session goes into the vault, and is put back when that fails, so what is

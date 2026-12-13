@@ -55,10 +55,14 @@ pub fn sweep(vault: &Vault, gone: &StoredProfile) -> Result<bool, CliError> {
     }
 }
 
+/// The extension of a vault entry's file: cli-common's own, which it does not
+/// export. `count_sees_what_the_vault_writes` fails when the two drift apart.
+const ENTRY_EXTENSION: &str = "pkv";
+
 /// How many sign-ins the vault holds, whoever's. Reads no keychain item.
 pub fn count(vault: &Vault) -> usize {
     let files = std::fs::read_dir(vault.dir()).into_iter().flatten();
-    let entry = |f: &std::fs::DirEntry| f.path().extension().is_some_and(|e| e == "pkv");
+    let entry = |f: &std::fs::DirEntry| f.path().extension().is_some_and(|e| e == ENTRY_EXTENSION);
     files.flatten().filter(entry).count()
 }
 
@@ -160,6 +164,17 @@ impl SessionStore for Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The count is of the files `Vault::put` writes, in the folder it writes them.
+    #[test]
+    fn count_sees_what_the_vault_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(pk_cli_auth::vault::MemoryKeys::new(), dir.path());
+        assert_eq!(count(&vault), 0);
+        vault.put("a/b", &pk_cli_secrets::Secret::new("x")).unwrap();
+        vault.put("c/d", &pk_cli_secrets::Secret::new("y")).unwrap();
+        assert_eq!(count(&vault), 2);
+    }
     use pk_cli_auth::vault::MemoryKeys;
     use pk_cli_secrets::Secret;
     use pk_med_smart::SESSION_FORMAT;

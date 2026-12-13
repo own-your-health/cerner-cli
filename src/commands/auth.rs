@@ -523,6 +523,11 @@ pub fn status_row(c: &Context, stored: &Stored) -> Value {
         });
     }
     row["credential_in_keychain"] = stored.in_keychain().into();
+    if let Stored::Missing = stored {
+        // A sign-in cut off between its config write and its vault write, or a
+        // `auth reset`: the patient is listed, and a sign-in mends it.
+        row["status"] = json!({ "authenticated": false, "renewable": false, "stored": false });
+    }
     row
 }
 
@@ -755,9 +760,28 @@ fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
     }
     ctx.note_vault();
     let removed = ctx.lock.forget(|| ctx.vault.clear())?;
-    let v = json!({ "sessions_removed": removed });
-    output::emit(ctx.json(), "auth-reset", v, |_| {
+    // The profiles of this config that listed patients: each signs in again.
+    let again: Vec<String> = match ctx.configured() {
+        Ok(profiles) => profiles
+            .names()
+            .filter(|n| {
+                profiles
+                    .settings::<ProfileSettings>(n)
+                    .is_ok_and(|s| !s.contexts.is_empty())
+            })
+            .map(|n| format!("`{BIN} auth login --profile {n} --org <ORG>`"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut v = json!({ "sessions_removed": removed });
+    if !again.is_empty() {
+        v["remedy"] = format!("sign in again: {}", again.join(", ")).into();
+    }
+    output::emit(ctx.json(), "auth-reset", v, |v| {
         println!("removed {removed} stored sign-in(s) and the vault's key");
+        if let Some(r) = v["remedy"].as_str() {
+            println!("{}{}", r[..1].to_uppercase(), &r[1..]);
+        }
     });
     Ok(())
 }
