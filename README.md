@@ -59,7 +59,7 @@ Cerner are Oracle's trademarks.
 Other reads: `cerner patients list`, `cerner documents list|download`,
 `cerner api GET Patient/<id>`, and `cerner records export --ndjson`, the
 `records-stream/v1` stream medrec reads. Every command that uses a sign-in
-takes `--profile <NAME>` (or `CERNER_PROFILE`).
+takes `--profile <NAME>`.
 
 **What needs you:**
 
@@ -125,9 +125,11 @@ Release assets are `cerner-<target>.tar.gz` and `.sha256` for
 |---|---|
 | `orgs refresh\|list\|search` | Oracle's list of Millennium tenants (`org-list/v1`), downloaded at most weekly into `~/.cache/cerner`. |
 | `orgs alias <NAME> <ORG>`, `unalias <NAME>`, `aliases` | Your own names for tenants, kept in the config. Every `--org` takes them, on sign-in, export, documents, `api` and logout. |
-| `profiles list\|add\|remove` | The logins this install signs in as, one per portal account (`profile-list/v1`). |
+| `profiles list\|add\|rename\|remove\|leftovers` | The logins this install signs in as, one per portal account, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). |
 | `auth login --org <ORG> [--label <WHO>]` | Standalone patient launch in the profile's Chrome window (PKCE), keeping a refresh token. |
 | `auth status` / `auth logout [--forget]` | Each of the profile's sign-ins and its state (`auth-status/v1`), and whether this install has its client id (`clients`). `logout` removes one or all; `--forget` also clears the settings other than profiles. |
+| `auth key [--no-dialog] [--wait <SECONDS>]` | Asks the keychain for the vault's key and says what it did (`auth-key/v1`). Run it first after an install, at the screen. |
+| `auth reset` | Removes every sign-in and the vault's key, for every `--config`, and asks first (`auth-reset/v1`). |
 | `auth probe --org <ORG>` | Whether the tenant knows this app's client id and redirect, and which sign-in host it sends a person to, without signing in (`auth-probe/v1`). |
 | `patients list [--status]` | The patients signed in, each with `self` or `proxy` (`patient-list/v1`). |
 | `records export --patient <ID> [--since D] --ndjson` | Every resource the health system serves, documents included, as `records-stream/v1`. |
@@ -141,17 +143,66 @@ Release assets are `cerner-<target>.tar.gz` and `.sha256` for
 
 Every command takes `--json`. Every command that uses a sign-in (`auth
 login|status|logout`, `patients`, `records`, `documents`, `api`) takes
-`--profile <NAME>`, or `CERNER_PROFILE`. There is no default, so one
-login's command never runs as another's.
+`--profile <NAME>`. There is no default, and no variable or setting picks one, so
+one login's command never runs as another's. The other commands refuse it.
 
-| Exit code | Meaning |
+| Exit code | When |
 |---|---|
 | 0 | OK |
+| 1 | Other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`cerner auth reset`), or it was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits. |
 | 2 | Usage |
-| 3 | Sign-in needed |
+| 3 | No sign-in is stored, the health system ended it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also `auth key` when it was not given the vault's key: a denied dialog, `--no-dialog` when one is needed, or `--wait` ran out (`error.reason` is `key_not_read`; nothing is lost). |
 | 4 | Not found, or a name that matches several tenants |
-| 5 | The health system or the network failed |
-| 6 | Confirmation needed (`profiles remove` without `--force`) |
+| 5 | The health system or the network failed, partway through an export too; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another cerner held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-ins: run it again to finish. |
+| 6 | A command that asks first (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+## Profiles
+
+What cerner keeps for a profile is its sign-ins, the vault entries `<storage
+name>/<organization>/<patient>`, and its Chrome profile.
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a rename keeps the sign-ins,
+and a profile removed and added again, or a config made anew, starts signed out.
+
+`profiles leftovers` lists what is kept that no profile in this config has, and
+`--remove <STORAGE_NAME>` deletes one after asking. Another `--config` of yours
+may still use a listed one. `profiles remove` takes the sign-ins the profile lists,
+and any other of its own when the vault reads without a dialog; when it does not,
+the command says to look at `profiles leftovers`.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+### Upgrading to v0.2.0
+
+Nothing to do for sign-ins: the profiles you have keep their names, sign-ins and
+settings. Scripts change where they relied on one of these:
+
+- `CERNER_PROFILE` is not read. Pass `--profile`.
+- A command that uses no sign-in refuses `--profile` (exit 2). It ignored it.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
+  remove` of one that is not is exit 2 (it was 4). A setup step that may run
+  twice checks `profiles list --json` first.
+- A keychain that is out of reach is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 with
+  `key_not_read`.
+- `auth login` asks the keychain before the window opens.
+- `records export` ends incomplete and `documents download --all` stops, both
+  with exit 5, when the token cannot be renewed partway for another reason than a
+  refusal (a server error, no connection). They skipped what was left and were
+  exit 0.
+- A sign-in that a newer cerner stored has no `error.reason` any more (it was
+  `credential_unreadable`): it is not damaged. The exit code stays 3.
+
+Going back to v0.1.1 works until a profile is added or renamed. After that v0.1.1
+refuses the config (exit 1, "was written by a newer version") and changes
+nothing. Before going back, remove each profile added since and rename each
+renamed one back, with this release. A profile removed for this is added and
+signed in again there.
 
 ## How sign-in works
 
@@ -169,12 +220,13 @@ login's command never runs as another's.
    refresh token, without a browser.
 
 Tokens are one encrypted file per profile and patient under
-`~/.config/cerner/vault/` (`<profile>/<organization>/<patient>`). They are
+`~/.config/cerner/vault/` (`<storage name>/<organization>/<patient>`). They are
 sealed with one key in the macOS Keychain (`piekstra.cerner`, account
 `vault-key`), so a newly built cerner asks macOS once, however many
 sign-ins it keeps. Nothing secret is written anywhere else. The vault and
 each profile's Chrome profile belong to your user on this computer, not to
-a config file: a second config naming the same profile is the same login.
+a config file: a second config that has a profile with the same storage name is
+the same login.
 
 ## Docs
 

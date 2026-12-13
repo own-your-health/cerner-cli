@@ -1,0 +1,51 @@
+{
+  "config": {
+    "client_id": "00000000-0000-0000-0000-0000000c11e7",
+    "profiles": {
+      "adult1": {
+        "contexts": [
+          {
+            "id": "eSelf0000000000000000001",
+            "organization": "00000000-0000-0000-0000-00000000e901",
+            "organization_name": "Mock Example Health",
+            "fhir_base": "http://127.0.0.1:9481/r4/00000000-0000-0000-0000-00000000e901",
+            "label": "adult1",
+            "relationship": "self",
+            "fhir_user": "Patient/eSelf0000000000000000001",
+            "signed_in_at": "2026-01-02T03:04:05Z"
+          },
+          {
+            "id": "eChild000000000000000002",
+            "organization": "00000000-0000-0000-0000-00000000e901",
+            "organization_name": "Mock Example Health",
+            "fhir_base": "http://127.0.0.1:9481/r4/00000000-0000-0000-0000-00000000e901",
+            "label": "child1",
+            "relationship": "proxy",
+            "fhir_user": "Patient/eSelf0000000000000000001",
+            "signed_in_at": "2026-01-02T03:04:05Z"
+          }
+        ]
+      },
+      "adult2": {
+        "contexts": [
+          {
+            "id": "eSelf0000000000000000001",
+            "organization": "00000000-0000-0000-0000-00000000e901",
+            "organization_name": "Mock Example Health",
+            "fhir_base": "http://127.0.0.1:9481/r4/00000000-0000-0000-0000-00000000e901",
+            "label": "adult2",
+            "relationship": "self",
+            "fhir_user": "Patient/eSelf0000000000000000001",
+            "signed_in_at": "2026-01-02T03:04:05Z"
+          }
+        ]
+      }
+    }
+  },
+  "vault": {
+    "ec41707d06b66e814c0156e28514e0a0045070b67a60747b57c12b08434b0390.pkv": "UEtWMba74P6bX8t+jOnxEXwfRYK58qRcqQ6/9KtYlGAJyjVbMndkm2iDQcz4HGHJuoRgze+L3y77WACvJbK38sCqqoRWw3SKT80w4OaCrLJoZe09Wn2Ep54lElbBmpmFNpwZvb9aPeAF90XTezSFJdsqj1h2kt1wHKwjS6et3zkJYwUUd7xQM8nZhDT48+JJQzV7Wh8260DRPDV9zR3GLh8NXgog1OEzHjIXFE9kiZWsLs8Na3L73+LX03HA7FlQcbDp5aEhLFO7L8anUm5fWeRZeowyfbu/IGIeCZKpO5fnilIhBKEcdBaZ3wxFn2+1FPfOPnrHX5N+Rovdaw6V0TPI3QewT1280XCNBHWbyJPcYUUnjs2nEobJvHT+R6WLaivKj7Ze36rbyZOgPxwjxZA1nSYUbhSY57yYksfOPr0zVRZ9LdrjWyo/zyZFbshv2leC98nGA7qfsJmai2mTXn2UE2D+x0v5gyYxcsoAErH9xf4H1yKqeztq5OMUVbNU8uMrSb4ukvTkWnPhws9Iwvhhn+0hy+xyIt9qNSyb0WMGwg+Otq0S95054+i3dOWCifsj2Pjb9FipOc4PONi6MxNYxxfKah4qecxyDpjRf5BXm5HPw6oBOQHk/GEpHRm6TyoEejWAtMiBwCOR1EtVn3xJoHVHcBWrI7ylv+o29dSLDQ3dErTFIrc25yKUIaxGavABVM2uOpNxxCd9kxy9A9hU9+aoElS/5/NX0k4a0KkZtfj7NLwaUaBuapXLBbReqEU+3+PSWseBejo6cwJTL5SmBDhURwDL4WM0zDNIaTrj7Wqxpe+DQQXZVLZgmjWLu5jZ6pK5cxUqE7mKR8CQk0bM3aL8lidekWxriV2xmVwWB2h6Wr4r2jMpWzn0bdjB2V81dB/HorPsLeZNBCRF+JzuhL1i1vcE/lAZOpgPxPM=",
+    "f24effc9ae8c16bf889bcdc03339862f667c49191be16c0baa257482698e2e2e.pkv": "UEtWMWTYnFxP1fU8jZnoCgiW2H7v5GBLjnLoFmgM1wov2jwaEEy3p4ILwMdzc2pHTZL+Kj4GafX+XofgsGwCt/pN6OErwU15PlP5e+HxiHMosuSmcNOqDzw1OTjynG+h2/Rh6UIJW3OrJPOoA/r5zE3m4aLxuGZHw946f2zY2f59mN03xIScwDpM1yYpn5bugqrvog15r8D4k4gKS3e2E+XuJIVc2/2vl2LjYq1OAITMoNGGp/VUXMP/F9ymWX+nBnl3pFYhKNxaxwuKg4P6qao2rUA0UgOr7sqmwBDstYWPTOLy8WNTk8r/C3pluALWIgRVqhv7AWbl8zxQtPVcPcGJIVVMU1RSiaU0w2TOVfaJg9O+o5i2E2J8BV0f8QITsApJXKY3zfJPCRwlipg6GzGhDuxmsrr67b2K5xvuXwhJ71BjXD1oiQZynyeWBX9IocpRnXao4JCY9JRbvygTn3CSTxEIYi/pjknmShNX5/M9cTEJoO1HiHf10otvhjvCYc7ceVwO5Q8tq1V6SQPvSKv6fgrUmrhEK9flkVkSIQdWVjk9PQbfa/iGI30gIo+DmzhW/3zCTnWZ6J12Oy8WqAVZkeYjTIY4NQeF5RcKRmI5xoKz2dYjMSV6AxilcdpXWFYVByhtNFvVCmjzNP/3cfP9a8XmtTo1zdJqTk42McSGNFZK/Sp3+N4EKV22LkfWeIoZtQI/W622iPz3+bm1OAzUskbVaKlBnRWakp1/Blzas20yS1cj4uEPKLXFLqv8VbmLOjnd2x2u/Dw64de0vBCW76qH+xGGJH/VUoZbyZvFTOnVaPylqxJ7dju4rzNDgqdcngxU2EU2YHS+OwZk3rdinz/dIQzQqEAZ1Z/VEtlsroBCMyvBIWA8ygDWO6El0MUSFTfcr2uPeJm07tVOTa6fAC4hJTkcFr+4CUOp0Lc=",
+    "91d3a1866516103898633720ac99f3ea7fe129b6de32525353619a51c2aec3fe.pkv": "UEtWMY9vftrAj4/8s0IgdZeXX6/IYnHdKDtCWRr0R18WUjA7l4hViMLHyV4X7u82jvKU5G+Kob1SNw041BbxUEm6ThphxCjIFgl+aiaQPZcY0rUoBpse1pxcOyB3S6ljfzgo6G/UmgnseKcA7UNbLrXh/vE5EOLhpFf0mk/IoqAuVsrJ7b4r75XQ3xPU7gwRXBa0kN3NNZEpxhcDg3sl8NUZbqDfBwGdaN11QXk16XJAteKrZN+Wl3JcLFJSmflQ1AHDN3YWyHzgGumSl0d9OzDhZG2ixxWStgKm+GkZO9RVmqdWtBlIQE4TF1gvBZm5VEa77APnXPyWmLbf238vXU/76Ptvj+Sr/h+oCATXMnFuMwJtz3Gp/poxRtm1cvLz/0wzvNy+u0WnmZyeWxXqO3d1ukqcoYu6vCvEA1hXPPGyj4CSGYQXj5l9HnDxwB5Y/XURTb5mjRyXSgLvDDYGQl417Cskqkj34/e+ZruNGC4iemdDNY4fEQGFAuf60wEPG3DjGa8QfXZS8AWB4prpg8Bsb3aeHFynL8H5+fNmL+O/6wVY+uy7MU8ClWcLE8Y7woeeY+lu8wHwW96iDXuCnsrx8Ha+U9JnX+uu/r0Fs3CM8JTXs05JGxZpTqNV91Gitk1fHBwU0h5cb32lm3xCAMf+rsLmKzPKJPOeCkj0x6eQrW/dV7ONKVm+i8nw9lLELR7Ttpky2598wO099CuaN0+6phIlE+Ln1gUWFvVZKGWvAhbAcK/QiJD0jE10sMktA0l4mSeKAxlS5uXnMPAn/SPX50Yzk92ybSxMXINYK/OJQBPNKkRiW/ns68eJ5KdFD+U10A4YB2bCbQN3hUNDY6dk49yvXo7WGmKYFlntQCLcNVlLg1e0ZSW4FWtRngY2QmDmJhS2jrGAsZGwJcadQUQj24769cSAs9Fgt9YQ94Y="
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}"
+}

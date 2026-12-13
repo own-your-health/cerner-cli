@@ -16,6 +16,12 @@ on this repository. Please do not open a public issue.
   Anyone holding the vault's key and its files can read that patient's
   records until then. `cerner auth logout` deletes it. The health system's
   "my authorizations" page revokes it at Oracle.
+- A keychain dialog that is denied, or a keychain out of reach, stops `auth
+  login` before its window opens, with nothing changed. `auth logout` and
+  `profiles remove` delete by name and need no key. `auth reset` removes every
+  sign-in and the vault's key, for every `--config`. A command that is still
+  running with a sign-in that was removed stops at its next request. No health
+  system is told of a removal.
 - **Profiles** keep logins apart. Every command that uses a sign-in names
   its profile, with no default. Each profile signs in in its own Chrome
   profile, so one portal account's cookies never sign in another. The
@@ -45,7 +51,9 @@ on this repository. Please do not open a public issue.
   `records.incomplete.ndjson` and leaves the last complete export whole. A
   symbolic link at `records.ndjson` is refused (exit 2).
 - **Renewals** are serialized across processes by a refresh lock under
-  `~/.config/cerner/`, so two processes never renew one sign-in at once.
+  `~/.config/cerner/`, so two processes never renew one sign-in at once. Every
+  write and removal of a sign-in holds it too, and one for a profile that was
+  removed meanwhile stores nothing.
 - **Records** go to stdout (`--ndjson`), which `medrec import --from
   cerner` runs and reads into its encrypted records folder. For Oracle's
   sandbox and local test servers only, they can go to a `0600` file. Saved

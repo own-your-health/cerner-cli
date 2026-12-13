@@ -20,15 +20,14 @@ crates from medical-common. Its shape follows
 | `src/registration.rs` | What Code Console needs, as pk-med-smart's `Registration` (`cerner registration`, `registration/v2`). It holds the form's fields, the redirect URI for the configured port, and the scopes as a selection kept equal to docs/registration.md's list by a test. It also gives the `no_client` error and the `ClientStatus` rows (`clients`) for `info` and `auth status`. |
 | `src/browser.rs` | The default browser, used when the profile's Chrome window cannot open. `CERNER_BROWSER` overrides the system's. |
 | `src/session.rs` | A profile's contexts (`ProfileSettings`, in the config), `pick`, and `Live`: a context's token for one run, renewed by pk-med-smart's `Renewer` under the refresh lock. A 401 to a just-renewed token ends the sign-in. |
-| `src/vault.rs` | The vault behind a trait, so tests use memory. `Sessions` is one profile's `SessionStore` over it, with `ProfileSessions`' entry names. |
+| `src/vault.rs` | `Sessions`, one profile's `SessionStore` over pk-med-smart's `ProfileSessions`, with cerner's remedies; what is left in the vault for a profile that goes (`sweep`). |
 | `src/fsutil.rs` | Owner-only files written whole (`write_private`). |
 | `src/fhir.rs` | `Fhir` over `pk_med_fhir::FhirClient`, with `Live` as its token source. It decides whether a request's error stops the export or is a skip (`Failure`). |
 | `src/export.rs` | Oracle's search plan (one search per type; dated, undated or always dated), the export order, and the types `--since` leaves unbounded. |
 | `tests/support/mock_oracle.rs` | A mock Oracle tenant on 127.0.0.1, with two tenants sharing a name (also `make mock`). |
 | `docs/api.md` | Oracle's behaviour and traps. Read it before changing sign-in or export, and change it in the same commit. |
 
-medical-common v0.6.13, pinned with cli-common v0.39.1 (the tag it builds
-on), owns the protocol and the stream:
+medical-common, pinned with the cli-common tag it builds on, owns the protocol and the stream:
 
 - `pk-med-smart` handles discovery, the standalone launch with PKCE, the
   code exchange, the refresh grant (`Renewer`), the `SmartSession` each
@@ -70,30 +69,47 @@ Medical records are the most sensitive data a household has.
 ## Credentials
 
 - There is one vault entry per (profile, organization, patient), named
-  `<profile>/<organization>/<patient>`. Each is an encrypted file under
+  `<storage name>/<organization>/<patient>`. Each is an encrypted file under
   `~/.config/cerner/vault/` holding the access and refresh tokens, sealed
   with one key in the Keychain (service `piekstra.cerner`, account
   `vault-key`; `pk_cli_auth::vault`). Tokens are never printed, logged, or
   put in argv.
 - The vault, the refresh lock and the browser profiles belong to this
   computer's user (cli-common anchors them to the home directory), not to a
-  config file. A profile name means one login whichever config names it.
+  config file. A storage name means one login whichever config has it.
   `Ctx::vault_note` says so when the config is not beside the vault.
 - The config holds patient contexts and organization aliases, so it stays
   owner-only. cli-common's `ConfigStore::save` writes it 0600 and whole
   (temporary file, then rename). `tests/cli_surface.rs` checks this.
 - A patient context carries no profile. The commands resolve it and pass a
-  `ProfileName` beside the context, so a remedy always names it.
-- Every command that uses a sign-in resolves `--profile` (or
-  `CERNER_PROFILE`) before the vault or the network. There is no default.
+  `StoredProfile` beside the context. Whatever is kept goes by its storage
+  name, never by its name, which a rename changes; a remedy names it.
+- Every command that uses a sign-in checks `--profile` with
+  `pk_med_records::require_profile` (`Ctx::profile`) before the vault or the
+  network. There is no default, and nothing else names one. `main` refuses the
+  flag for the others (`Command::without_profile`).
+  `tests/profile_required.rs` has every command; add a new one there.
+- Every write and removal of a sign-in holds the refresh lock, and checks there
+  that the profile is still configured. The patient goes into the config before
+  its session goes into the vault, and is put back when that fails, so what is
+  stored can be found without the vault's key. `auth logout` deletes what it
+  found before and after it waited for the lock.
+- `Sessions::held` tells a session that never reads from a keychain that did
+  not give the key and from a newer cerner's session. Only the first may be
+  replaced or called gone. `auth login` asks for the vault's key before a window
+  opens. `auth logout`, `profiles remove` and `auth reset` need no key.
+- A run ends at its first failed renewal, and at its next request once its
+  sign-in was removed. `FhirClient` keeps the first error of its token source,
+  and `Fhir::failure` asks `skippable` before it calls an error a skip.
 - Renewals run under `pk_cli_auth::refresh_lock::RefreshLock`, so two
   processes never renew one sign-in at once. Oracle's access token lasts
   570 seconds; the refresh token lasts until revoked or three months unused.
 - Tests and `make verify` never read the real Keychain.
   `CERNER_KEYCHAIN_SERVICE` names an empty service for the surface tests
-  and `smoke`, and moves the vault's files to `vault.<service>/` beside the
-  config. The in-process tests use `MemoryVault` and a stand-in window that
-  never runs Chrome.
+  and `smoke`, and moves the vault's files to `vault/<service>/` and the
+  refresh lock to `token-refresh.lock`, both beside the config. The in-process
+  tests use a vault over `MemoryKeys` and a stand-in window that never runs
+  Chrome.
 - If a `cerner` call hangs, it is waiting on a Keychain approval. Stop
   calling it and tell the owner; a retry only raises another dialog.
 
@@ -128,6 +144,8 @@ Medical records are the most sensitive data a household has.
   logout, export, documents and `api`, in-process against the mock.
 - `tests/cli_surface.rs` covers the binary's help, exit codes, JSON errors,
   `info`, completions, and the directory against the mock.
+- `tests/profile_required.rs` covers which commands need `--profile`, in
+  pk-med-records' tests.
 - `tests/fixture_shapes.rs` and `tests/no_personal_data.rs`.
 
 ## Definition of done

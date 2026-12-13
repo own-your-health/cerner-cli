@@ -57,9 +57,10 @@ mock:
 # and cache live under target/smoke.
 SMOKE_DIR := $(CURDIR)/target/smoke
 SMOKE := CERNER_KEYCHAIN_SERVICE=piekstra.cerner.hermetic-tests \
-	XDG_CONFIG_HOME=$(SMOKE_DIR)/config XDG_CACHE_HOME=$(SMOKE_DIR)/cache \
+	HOME=$(SMOKE_DIR)/home XDG_CONFIG_HOME=$(SMOKE_DIR)/config XDG_CACHE_HOME=$(SMOKE_DIR)/cache \
 	./target/release/$(BIN)
 smoke: release
+	@rm -rf $(SMOKE_DIR)
 	@$(SMOKE) --version >/dev/null
 	@$(SMOKE) info --json >/dev/null
 	@$(SMOKE) completions bash >/dev/null
@@ -69,9 +70,9 @@ smoke: release
 	@$(SMOKE) patients list --json --profile smoke1 >/dev/null
 	@! $(SMOKE) auth status --json >/dev/null 2>&1
 	@for c in "orgs list" "orgs search" "orgs refresh" "auth login" "auth status" \
-		"auth logout" "patients list" "records export" "documents list" \
+		"auth logout" "auth key" "auth reset" "patients list" "records export" "documents list" \
 		"documents download" "api" "config set" "profiles list" "profiles add" \
-		"profiles remove" "orgs alias" "orgs aliases"; do \
+		"profiles rename" "profiles remove" "profiles leftovers" "orgs alias" "orgs aliases"; do \
 		$(SMOKE) $$c --help >/dev/null || exit 1; done
 	@echo "smoke ok"
 

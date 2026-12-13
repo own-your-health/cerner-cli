@@ -17,7 +17,28 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
-    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), cli.profile.clone())?;
+    let given = cli.profile.profile.clone();
+    if let Some(command) = cli.command.without_profile() {
+        pk_med_records::refuse_profile(given.as_deref(), BIN, command)?;
+    }
+    // These two run wherever the binary does, whatever its config or HOME.
+    match &cli.command {
+        Command::SelfUpdate(args) => {
+            return Updater {
+                repo: REPO.into(),
+                binary: BIN.into(),
+                target: env!("BUILD_TARGET").into(),
+                current: env!("CARGO_PKG_VERSION").into(),
+            }
+            .run(args, cli.common.json, cli.common.quiet)
+        }
+        Command::Completions { shell } => {
+            clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
+            return Ok(());
+        }
+        _ => {}
+    }
+    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), given)?;
     match &cli.command {
         Command::Orgs(cmd) => commands::orgs::run(&ctx, cmd),
         Command::Auth(cmd) => commands::auth::run(&ctx, cmd),
@@ -28,17 +49,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Profiles(cmd) => commands::profiles::run(&ctx, cmd),
         Command::Config(cmd) => commands::config::run(&ctx, cmd),
         Command::Registration => commands::registration::run(&ctx),
-        Command::SelfUpdate(args) => Updater {
-            repo: REPO.into(),
-            binary: BIN.into(),
-            target: env!("BUILD_TARGET").into(),
-            current: env!("CARGO_PKG_VERSION").into(),
-        }
-        .run(args, cli.common.json, cli.common.quiet),
-        Command::Completions { shell } => {
-            clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
-            Ok(())
-        }
+        Command::SelfUpdate(_) | Command::Completions { .. } => unreachable!("ran above"),
         Command::Info => {
             let info = CliInfo::new(
                 BIN,

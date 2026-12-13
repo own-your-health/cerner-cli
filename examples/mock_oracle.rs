@@ -24,9 +24,8 @@ fn main() {
          cerner config set directory_url {}\n  \
          cerner config set client_id {}\n  \
          cerner profiles add mock\n  \
-         export CERNER_PROFILE=mock\n  \
-         cerner auth login --org {} --label adult1\n  \
-         cerner records export --patient adult1 --ndjson | head -c 400\n\n\
+         cerner auth login --profile mock --org {} --label adult1\n  \
+         cerner records export --profile mock --patient adult1 --ndjson | head -c 400\n\n\
          `auth login` opens the profile's Chrome window, where the mock's sign-in redirects\n\
          straight back; where Chrome cannot open, the stand-in browser (curl) follows the\n\
          redirect instead. `--child` signs in a child through proxy access instead. Ctrl-C\n\

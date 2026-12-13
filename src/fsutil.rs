@@ -1,4 +1,4 @@
-//! Owner-only files, written whole: `pk_cli_drive::private_file` writes a
+//! Owner-only files, written whole: `pk_cli_core::private_file` writes a
 //! temp file beside the target, created exclusively (`O_EXCL`) with mode
 //! `0600`, syncs it to disk, and renames it over the target. A reader never
 //! sees half a file, even after a crash; nobody else on the machine can
@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
+use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
-use pk_cli_drive::private_file::{self, Replace};
 
 /// Write `bytes` to `path` as described above, creating its directory
 /// owner-only when missing.

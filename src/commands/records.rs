@@ -73,7 +73,8 @@ fn export_cmd(ctx: &Ctx, args: &ExportArgs) -> Result<(), CliError> {
         ))
         .with_remedy(format!(
             "import them into medrec's records folder, which runs this export itself: \
-             `medrec --profile <FOLDER> import --from {BIN} --from-profile {p} --org {} --patient {}`",
+             `medrec --profile <FOLDER> import --from {BIN} --from-profile {} --org {} --patient {}`",
+            p.name(),
             c.organization,
             c.display()
         )));

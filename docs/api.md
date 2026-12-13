@@ -149,6 +149,9 @@ patient on 2026-11-29.
   from what names them.
 - A large search on the sandbox can answer 504 after about 55 seconds. It is
   a skip in the export's trailer, not the export's end.
+- An export ends, rather than skip what is left, when its token cannot be
+  renewed partway (one try; exit 5 for a 5xx or no answer, exit 3 for a refused
+  grant), and at its next request once its sign-in was removed (exit 3).
 
 | Type | `--since` | Notes |
 |---|---|---|

@@ -31,22 +31,32 @@ fn cerner(home: &std::path::Path) -> Command {
     cmd.env("CERNER_KEYCHAIN_SERVICE", "piekstra.cerner.hermetic-tests")
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        // A config write takes its lock under HOME.
+        .env("HOME", home.join("home"))
         .env("CERNER_BROWSER", "/usr/bin/false")
         .env_remove("CERNER_CONFIG")
-        .env_remove("CERNER_PROFILE")
         .env_remove("NO_COLOR");
     cmd
 }
 
-/// [`cerner`] as the profile `acct1`, which it adds first.
+/// [`cerner`] as the profile `acct1`, which it adds the first time.
 fn as_acct1(home: &std::path::Path) -> Command {
-    cerner(home)
-        .args(["profiles", "add", "acct1"])
-        .assert()
-        .success();
+    with_acct1(home);
     let mut cmd = cerner(home);
-    cmd.env("CERNER_PROFILE", "acct1");
+    cmd.args(["--profile", "acct1"]);
     cmd
+}
+
+/// [`cerner`] with the profile `acct1` configured and not named.
+fn with_acct1(home: &std::path::Path) -> Command {
+    let config = std::fs::read_to_string(home.join("config/cerner/config.json"));
+    if !config.unwrap_or_default().contains("acct1") {
+        cerner(home)
+            .args(["profiles", "add", "acct1"])
+            .assert()
+            .success();
+    }
+    cerner(home)
 }
 
 fn json_of(out: &[u8]) -> Value {
@@ -86,6 +96,7 @@ fn every_command_renders_help() {
         vec!["config", "set", "--help"],
         vec!["config", "unset", "--help"],
         vec!["auth", "probe", "--help"],
+        vec!["auth", "reset", "--help"],
         vec!["profiles", "--help"],
         vec!["profiles", "list", "--help"],
         vec!["profiles", "add", "--help"],
@@ -93,6 +104,9 @@ fn every_command_renders_help() {
         vec!["orgs", "alias", "--help"],
         vec!["orgs", "unalias", "--help"],
         vec!["orgs", "aliases", "--help"],
+        vec!["profiles", "rename", "--help"],
+        vec!["profiles", "leftovers", "--help"],
+        vec!["auth", "key", "--help"],
         vec!["self-update", "--help"],
         vec!["completions", "--help"],
         vec!["info", "--help"],
@@ -408,7 +422,12 @@ fn bad_arguments_are_refused_before_anything_else() {
         (vec!["orgs", "list", "--limit", "0"], 2),
         (vec!["nonsense"], 2),
     ] {
-        as_acct1(&home).args(&args).assert().code(code);
+        // `--profile` only where the command takes it: elsewhere it is exit 2 itself.
+        let mut cmd = match args[..2.min(args.len())] {
+            ["auth", "login"] | ["records" | "documents" | "api", ..] => as_acct1(&home),
+            _ => with_acct1(&home),
+        };
+        cmd.args(&args).assert().code(code);
     }
     let out = as_acct1(&home)
         .args(["auth", "login", "--org", "sandbox", "--json"])
@@ -425,7 +444,7 @@ fn bad_arguments_are_refused_before_anything_else() {
 #[test]
 fn config_round_trips() {
     let home = tmp();
-    as_acct1(&home)
+    with_acct1(&home)
         .args([
             "config",
             "set",
@@ -434,11 +453,11 @@ fn config_round_trips() {
         ])
         .assert()
         .success();
-    as_acct1(&home)
+    with_acct1(&home)
         .args(["config", "set", "redirect_port", "8123"])
         .assert()
         .success();
-    as_acct1(&home)
+    with_acct1(&home)
         .args([
             "config",
             "set",
@@ -447,7 +466,7 @@ fn config_round_trips() {
         ])
         .assert()
         .success();
-    let out = as_acct1(&home)
+    let out = with_acct1(&home)
         .args(["config", "show", "--json"])
         .assert()
         .success()
@@ -458,15 +477,15 @@ fn config_round_trips() {
     assert_eq!(v["client_id"], "00000000-0000-0000-0000-000000000001");
     assert_eq!(v["redirect_port"], 8123);
     assert_eq!(v["redirect_uri"], "https://pages.example.org/callback");
-    as_acct1(&home)
+    with_acct1(&home)
         .args(["config", "unset", "redirect_uri"])
         .assert()
         .success();
-    as_acct1(&home)
+    with_acct1(&home)
         .args(["config", "unset", "redirect_port"])
         .assert()
         .success();
-    let out = as_acct1(&home)
+    let out = with_acct1(&home)
         .args(["config", "path", "--json"])
         .assert()
         .success()
@@ -493,7 +512,7 @@ fn config_round_trips() {
         ),
         (&Value::Bool(true), &Value::Bool(true), &Value::Bool(true))
     );
-    let out = as_acct1(&home)
+    let out = with_acct1(&home)
         .args(["config", "show", "--json"])
         .assert()
         .success()
@@ -631,7 +650,7 @@ fn no_color_is_accepted() {
         .success();
 }
 
-/// A command that uses a sign-in needs `--profile` (or CERNER_PROFILE):
+/// A command that uses a sign-in needs `--profile`:
 /// without one it is exit 2, naming the remedy or the configured profiles,
 /// before the Keychain or the network.
 #[test]
@@ -661,7 +680,7 @@ fn a_login_command_needs_its_profile() {
             .args(&args)
             .assert()
             .code(2)
-            .stderr(predicate::str::contains("configured: acct1"));
+            .stderr(predicate::str::contains("profiles: acct1"));
         cerner(&home)
             .args(&args)
             .args(["--profile", "acct9"])
@@ -728,19 +747,16 @@ fn profiles_round_trip() {
         .args(["profiles", "remove", "acct1"])
         .assert()
         .code(6);
+    // Tests of what a removal deletes are in e2e.rs: here the keychain is out of
+    // reach, as HOME is a scratch folder.
     cerner(&home)
-        .args(["profiles", "remove", "acct1", "--force"])
+        .args(["profiles", "remove", "acct9", "--force"])
         .assert()
-        .success();
+        .code(2);
     assert_eq!(
         list(&home)["profiles"],
-        serde_json::json!([{"name": "adult2-org"}])
+        serde_json::json!([{"name": "acct1"}, {"name": "adult2-org"}])
     );
-    cerner(&home)
-        .args(["profiles", "remove", "acct1", "--force"])
-        .assert()
-        .code(4);
-    assert_eq!(list(&home)["profiles"].as_array().unwrap().len(), 1);
 }
 
 /// The config holds each profile's patient contexts, so every write leaves

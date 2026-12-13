@@ -1,14 +1,19 @@
-//! `cerner auth login|status|logout|probe`.
+//! `cerner auth login|status|logout|reset|probe`.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
+use pk_cli_auth::key::KeyArgs;
 use pk_cli_auth::oauth::{random_token, AuthorizationRequest, ClientAuth, OAuthClient, Pkce};
+use pk_cli_auth::profile::{browser_signin, store_signin, vault_leftovers};
+use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthMethod, AuthStatus};
+use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::transport::{HttpRequest, Transport};
-use pk_cli_core::{block_on, output, CliError};
+use pk_cli_core::{block_on, confirm, output, CliError};
 use pk_med_smart::{
-    begin, decode_session, discover, LaunchRequest, ScopeSet, SessionStore, SmartApp, SmartSession,
-    VendorQuirks,
+    begin, discover, LaunchRequest, ScopeSet, SessionStore, SmartApp, SmartSession, VendorQuirks,
 };
 use serde_json::{json, Value};
 
@@ -19,7 +24,8 @@ use crate::fhir::Fhir;
 use crate::oracle::{self, OracleQuirks};
 use crate::orgs::{self, Org};
 use crate::registration::{self, Which};
-use crate::session::{self, now, Context};
+use crate::session::{self, now, Context, ProfileSettings};
+use crate::vault::{lost_key, Sessions, UPDATE_REMEDY};
 
 fn now_u64() -> u64 {
     now().max(0) as u64
@@ -31,6 +37,18 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::Status => status(ctx),
         AuthCmd::Logout(args) => logout(ctx, args),
         AuthCmd::Probe(args) => probe(ctx, args),
+        AuthCmd::Key(args) => key(ctx, args),
+        AuthCmd::Reset { force } => reset(ctx, *force),
+    }
+}
+
+/// `auth key`: a lost key names `auth reset`, as every other read of the vault
+/// does.
+fn key(ctx: &Ctx, args: &KeyArgs) -> Result<(), CliError> {
+    let check = ctx.vault.check_key(args)?.map_failure(lost_key);
+    match check.emit(ctx.json()) {
+        0 => Ok(()),
+        code => std::process::exit(code),
     }
 }
 
@@ -198,7 +216,8 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     if args.timeout == 0 || args.timeout > 60 {
         return Err(CliError::Usage("--timeout is 1 to 60 minutes".into()));
     }
-    let profile = ctx.profile_name()?;
+    let (signing_in, settings) = ctx.profile()?;
+    let profile = signing_in.name();
     let cfg = ctx.config()?;
     require_client(&cfg)?;
     let org = resolve_org(ctx, &args.org)?;
@@ -206,8 +225,20 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     // Discovery's answer names the endpoints the sign-in goes to, so it too
     // must come over https (or from this machine).
     pk_cli_core::transport::require_secure_url(&org.fhir_base)?;
+    // Before anyone signs in for a session that could not be stored: the lock, the
+    // profile, the vault's key, and an entry a newer cerner stored, which this one
+    // must not replace.
     let lock = &ctx.lock;
     lock.before_signin()?;
+    let sessions = ctx.sessions(&signing_in);
+    sessions.before_signin()?;
+    for c in settings
+        .contexts
+        .iter()
+        .filter(|c| c.organization == org.id)
+    {
+        sessions.held(&c.account())?;
+    }
 
     let t = transport()?;
     let quirks = OracleQuirks;
@@ -223,110 +254,124 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     if let Some(page) = &cfg.redirect_uri {
         app = app.redirect_uri(page.clone());
     }
-    let signin = begin(
-        &app,
-        LaunchRequest {
-            config: &config,
-            fhir_base: &org.fhir_base,
-            aud: Some(org.aud()),
-            scopes: ScopeSet::parse(&cfg.scope()),
-            quirks: &quirks,
-        },
-    )?;
-    let url = signin.url().to_string();
-    // The profile's own Chrome window, so one login's cookies never sign
-    // in another; kept open until the answer arrives.
-    let mut window = None;
-    let mut opened = false;
-    if !args.no_browser {
-        match (ctx.window)(&Opening {
-            profile: &profile,
-            address: &url,
-        }) {
-            Ok(w) => {
-                window = Some(w);
-                opened = true;
-            }
-            Err(e) => {
-                ctx.note(format!(
-                    "warning: the sign-in window did not open ({}); using the default browser, \
-                     whose cookies every profile shares",
-                    e.message()
-                ));
-                opened = (ctx.browser)(&url);
+    let oauth = OAuthClient::new(t.clone(), BIN, version);
+    let sign_in = || -> Result<(SmartSession, Context), CliError> {
+        let signin = begin(
+            &app,
+            LaunchRequest {
+                config: &config,
+                fhir_base: &org.fhir_base,
+                aud: Some(org.aud()),
+                scopes: ScopeSet::parse(&cfg.scope()),
+                quirks: &quirks,
+            },
+        )?;
+        let url = signin.url().to_string();
+        // The profile's own Chrome window, so one login's cookies never sign
+        // in another; kept open until the answer arrives.
+        let mut window = None;
+        let mut opened = false;
+        if !args.no_browser {
+            match (ctx.window)(&Opening {
+                profile: &signing_in,
+                address: &url,
+            }) {
+                Ok(w) => {
+                    window = Some(w);
+                    opened = true;
+                }
+                Err(e) => {
+                    ctx.note(format!(
+                        "warning: the sign-in window did not open ({}); using the default browser, \
+                         whose cookies every profile shares",
+                        e.message()
+                    ));
+                    opened = (ctx.browser)(&url);
+                }
             }
         }
-    }
-    let through = cfg
-        .redirect_uri
-        .as_ref()
-        .map(|page| format!("\nThe browser comes back through {page} to this computer."))
-        .unwrap_or_default();
-    eprintln!(
-        "Sign in to {} in the browser{} with the health system's patient-portal account. If a \
-         list of people appears, pick the one to link, then allow the app to read the \
-         records: cerner renews access on its own until the access is removed or unused for \
-         three months.{through}\n\
-         If no browser opened, visit:\n  {url}",
-        org.name,
-        if opened { " window that opened" } else { "" }
-    );
-    let code = signin.wait_for_code(Duration::from_secs(args.timeout * 60), |why| {
-        eprintln!("ignored an answer that is not this sign-in's: {why}")
-    })?;
-    drop(window);
-    let oauth = OAuthClient::new(t.clone(), BIN, version);
-    let mut session = block_on(signin.exchange(&oauth, &client, &code, &org.id, now_u64()))
-        .map_err(|e| match e.remedy() {
-            // pk-med-smart's generic "sign in again", as this sign-in's command.
-            Some(pk_med_smart::remedy::SIGN_IN | pk_med_smart::remedy::SIGN_IN_AGAIN) => {
-                let label = args
-                    .label
-                    .as_ref()
-                    .map(|l| format!(" --label {l}"))
-                    .unwrap_or_default();
-                e.with_remedy(format!(
-                    "sign in again: `{BIN} auth login --profile {profile} --org {}{label}`",
-                    org.id
-                ))
-            }
-            _ => e,
+        let through = cfg
+            .redirect_uri
+            .as_ref()
+            .map(|page| format!("\nThe browser comes back through {page} to this computer."))
+            .unwrap_or_default();
+        eprintln!(
+            "Sign in to {} in the browser{} with the health system's patient-portal account. If \
+             a list of people appears, pick the one to link, then allow the app to read the \
+             records: cerner renews access on its own until the access is removed or unused for \
+             three months.{through}\n\
+             If no browser opened, visit:\n  {url}",
+            org.name,
+            if opened { " window that opened" } else { "" }
+        );
+        let code = signin.wait_for_code(Duration::from_secs(args.timeout * 60), |why| {
+            eprintln!("ignored an answer that is not this sign-in's: {why}")
         })?;
-    session.tokens.expires_at = Some(session::expiry(&session.tokens));
-    let patient = session.patient.clone().ok_or_else(|| {
-        CliError::Upstream(
-            "the organization granted access without a patient; the app is not registered \
-             for patients (docs/registration.md)"
-                .into(),
-        )
-    })?;
-    // pk-med-fhir's id rule, so every patient a sign-in keeps can be read:
-    // up to 256 characters, past FHIR's 64. The id also names the Keychain
-    // account.
-    if !pk_med_fhir::is_id(&patient) {
-        return Err(CliError::Upstream(
-            "the organization granted access to a patient id that is not a FHIR id".into(),
-        ));
-    }
-    let fhir_user = session
-        .fhir_user
-        .as_deref()
-        .and_then(oracle::fhir_user_reference);
-    let at = now();
-
-    let sessions = ctx.sessions(&profile);
-    lock.store_signin(|| sessions.save(&session))?;
-    let context = Context {
-        id: patient.clone(),
-        organization: org.id.clone(),
-        organization_name: org.name.clone(),
-        fhir_base: org.fhir_base.clone(),
-        label: args.label.clone(),
-        relationship: oracle::relationship(fhir_user.as_deref(), &patient).map(str::to_string),
-        fhir_user,
-        signed_in_at: rfc3339(at),
+        drop(window);
+        let mut session = block_on(signin.exchange(&oauth, &client, &code, &org.id, now_u64()))
+            .map_err(|e| match e.remedy() {
+                // pk-med-smart's generic "sign in again", as this sign-in's command.
+                Some(pk_med_smart::remedy::SIGN_IN | pk_med_smart::remedy::SIGN_IN_AGAIN) => {
+                    let label = args
+                        .label
+                        .as_ref()
+                        .map(|l| format!(" --label {l}"))
+                        .unwrap_or_default();
+                    e.with_remedy(format!(
+                        "sign in again: `{BIN} auth login --profile {profile} --org {}{label}`",
+                        org.id
+                    ))
+                }
+                _ => e,
+            })?;
+        session.tokens.expires_at = Some(session::expiry(&session.tokens));
+        let patient = session.patient.clone().ok_or_else(|| {
+            CliError::Upstream(
+                "the organization granted access without a patient; the app is not registered \
+                 for patients (docs/registration.md)"
+                    .into(),
+            )
+        })?;
+        // pk-med-fhir's id rule, so every patient a sign-in keeps can be read:
+        // up to 256 characters, past FHIR's 64. The id also names the vault entry.
+        if !pk_med_fhir::is_id(&patient) {
+            return Err(CliError::Upstream(
+                "the organization granted access to a patient id that is not a FHIR id".into(),
+            ));
+        }
+        let fhir_user = session
+            .fhir_user
+            .as_deref()
+            .and_then(oracle::fhir_user_reference);
+        let at = now();
+        let context = Context {
+            id: patient.clone(),
+            organization: org.id.clone(),
+            organization_name: org.name.clone(),
+            fhir_base: org.fhir_base.clone(),
+            label: args.label.clone(),
+            relationship: oracle::relationship(fhir_user.as_deref(), &patient).map(str::to_string),
+            fhir_user,
+            signed_in_at: rfc3339(at),
+        };
+        Ok((session, context))
     };
-    ctx.update_profile(&profile, |settings| settings.upsert(context.clone()))?;
+    // The window's browser profile goes when the profile went meanwhile; nothing
+    // is stored then.
+    let load = || ctx.configured();
+    let (session, context) = if args.no_browser {
+        let signed_in = sign_in()?;
+        store_signin(lock, load, &signing_in, |_| keep(ctx, &sessions, signed_in))?
+    } else {
+        browser_signin(
+            lock,
+            load,
+            &signing_in,
+            sign_in,
+            |_, signed_in| keep(ctx, &sessions, signed_in),
+            &ctx.browser_profiles.forget,
+        )?
+    };
 
     if session.tokens.refresh_token.is_none() {
         ctx.note(format!(
@@ -375,6 +420,36 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
         );
     }
     Ok(())
+}
+
+/// The context into the config, then the session into the vault, with the lock
+/// held and the profile still configured. The context goes first: it names the
+/// vault entry, so whatever is stored can be found and removed without the vault's
+/// key. When the session cannot be stored the profile lists what it listed before.
+fn keep(
+    ctx: &Ctx,
+    sessions: &Sessions,
+    (session, context): (SmartSession, Context),
+) -> Result<(SmartSession, Context), CliError> {
+    let profile = sessions.stored_profile();
+    let before = ctx.current(profile)?.map(|(_, s)| s).unwrap_or_default();
+    let before = before.find(&context).cloned();
+    ctx.update_settings(profile, |s| s.upsert(context.clone()))?;
+    let Err(failed) = sessions.save(&session) else {
+        return Ok((session, context));
+    };
+    let back = ctx.update_settings(profile, |s| {
+        s.remove(&context.organization, &context.id);
+        if let Some(before) = before {
+            s.upsert(before);
+        }
+    });
+    Err(match back {
+        Ok(()) => failed,
+        Err(e) => failed.with_note(format_args!(
+            "the profile lists the patient all the same, since the config could not be put back: {e}"
+        )),
+    })
 }
 
 /// One read of the patient's own record, to prove the session works,
@@ -458,30 +533,29 @@ pub fn usable(row: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// A context's stored session. A Keychain that refuses the read is the
-/// error; an item that does not read is [`Stored::Unreadable`].
-pub fn stored(
-    ctx: &Ctx,
-    profile: &pk_cli_config::profile::ProfileName,
-    c: &Context,
-) -> Result<Stored, CliError> {
-    let Some(text) = ctx.sessions(profile).read(&c.account())? else {
-        return Ok(Stored::Missing);
-    };
-    Ok(match decode_session(&text) {
-        Ok(s) => Stored::Session(Box::new(s)),
-        Err(e) => Stored::Unreadable(e),
-    })
+/// A context's stored session. A keychain that does not give the vault's key, or a
+/// key that is lost, is the error: it never reads as signed out. An entry that does
+/// not read, or that a newer cerner stored, is [`Stored::Unreadable`], so the rows
+/// of the others show.
+pub fn stored(ctx: &Ctx, profile: &StoredProfile, c: &Context) -> Result<Stored, CliError> {
+    match ctx.sessions(profile).held(&c.account()) {
+        Ok(Held::Nothing) => Ok(Stored::Missing),
+        Ok(Held::Is(s)) => Ok(Stored::Session(Box::new(s))),
+        Ok(Held::Lost(e)) if e.reason() == Some(KEY_UNUSABLE) => Err(e),
+        Ok(Held::Lost(e)) => Ok(Stored::Unreadable(e)),
+        Err(e) if e.remedy() == Some(UPDATE_REMEDY) => Ok(Stored::Unreadable(e)),
+        Err(e) => Err(e),
+    }
 }
 
 fn status(ctx: &Ctx) -> Result<(), CliError> {
-    let profile = ctx.profile_name()?;
-    let contexts = ctx.contexts(&profile)?;
+    let (signed_in, ProfileSettings { contexts }) = ctx.profile()?;
+    let profile = signed_in.name();
     let mut rows = Vec::new();
     let mut any_stored = false;
     let mut any_usable = false;
     for c in &contexts {
-        let s = stored(ctx, &profile, c)?;
+        let s = stored(ctx, &signed_in, c)?;
         any_stored |= s.in_keychain();
         any_usable |= s.session().is_some_and(|s| session::usable(s, now()));
         rows.push(status_row(c, &s));
@@ -528,10 +602,11 @@ fn status(ctx: &Ctx) -> Result<(), CliError> {
 }
 
 fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
-    let profile = ctx.profile_name()?;
-    let contexts = ctx.contexts(&profile)?;
-    let chosen: Vec<&Context> = match (&args.patient, &args.org) {
-        (None, None) => contexts.iter().collect(),
+    let (signed_in, ProfileSettings { contexts }) = ctx.profile()?;
+    let profile = signed_in.name();
+    // Which ones is decided here; what there is to remove, under the lock.
+    let chosen: Option<Vec<&Context>> = match (&args.patient, &args.org) {
+        (None, None) => None,
         (patient, org) => {
             let org_id = match org {
                 Some(o) if o.eq_ignore_ascii_case(orgs::SANDBOX_ID) => {
@@ -549,9 +624,9 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
                 }),
                 None => None,
             };
-            match patient {
+            Some(match patient {
                 Some(p) => vec![session::pick(
-                    &profile,
+                    profile,
                     &contexts,
                     Some(p),
                     org_id.as_deref(),
@@ -560,24 +635,60 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
                     .iter()
                     .filter(|c| Some(&c.organization) == org_id.as_ref())
                     .collect(),
-            }
+            })
         }
     };
-    let sessions = ctx.sessions(&profile);
-    let mut removed = Vec::new();
-    for c in chosen {
-        let account = c.account();
-        ctx.lock.forget(|| sessions.delete(&account))?;
-        ctx.update_profile(&profile, |settings| settings.remove(&c.organization, &c.id))?;
-        removed.push(json!({ "id": c.id, "organization": c.organization }));
+    // The lock makes the directory it is in. Without one nothing was ever stored,
+    // and no cerner is storing now.
+    let had_vault = ctx.vault.dir().exists();
+    let sessions = ctx.sessions(&signed_in);
+    // Runs again when another cerner held the lock: then what that one stored
+    // goes too, and what it stores for a context the first run took out of the
+    // config.
+    let gone = RefCell::new(Vec::<Context>::new());
+    let take = || {
+        let now = ctx.current(&signed_in)?;
+        if let Some((_, s)) = &now {
+            let wanted = |c: &&Context| match &chosen {
+                None => true,
+                Some(chosen) => chosen.iter().any(|o| o.account() == c.account()),
+            };
+            let mut gone = gone.borrow_mut();
+            for c in s.contexts.iter().filter(wanted) {
+                if !gone.iter().any(|g| g.account() == c.account()) {
+                    gone.push(c.clone());
+                }
+            }
+        }
+        let gone = gone.borrow();
+        for c in gone.iter() {
+            sessions.delete(&c.account())?;
+        }
+        if now.is_none() || gone.is_empty() {
+            return Ok(());
+        }
+        ctx.update_settings(&signed_in, |s| {
+            s.contexts
+                .retain(|c| !gone.iter().any(|g| g.account() == c.account()))
+        })
+    };
+    if had_vault || !contexts.is_empty() {
+        ctx.lock.forget(take)?;
     }
+    let removed: Vec<Value> = gone
+        .borrow()
+        .iter()
+        .map(|c| json!({ "id": c.id, "organization": c.organization }))
+        .collect();
     if args.forget {
         // The settings other than profiles: another profile's sign-ins
         // stay listed with it.
-        let cfg = ctx.config()?;
-        ctx.store.save(&Config {
-            profiles: cfg.profiles,
-            ..Config::default()
+        ctx.update(|cfg| {
+            *cfg = Config {
+                profiles: cfg.profiles.clone(),
+                ..Config::default()
+            };
+            Ok(())
         })?;
     }
     // A logout never removes a profile, with `--forget` or without.
@@ -601,6 +712,52 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
                 ""
             }
         );
+    });
+    Ok(())
+}
+
+/// What `auth reset` asks. One vault serves every `--config`, so it names how many
+/// sign-ins no profile of this one has, when the vault can be listed without a
+/// keychain dialog; its key is often why one resets it.
+pub fn reset_question(ctx: &Ctx) -> String {
+    let quietly = LeftoversArgs {
+        no_dialog: true,
+        ..Default::default()
+    };
+    let others = ctx.configured().and_then(|profiles| {
+        let mut found = Leftovers::new(BIN, &profiles)?;
+        vault_leftovers(&ctx.vault, &quietly, &[], &mut found)?;
+        let left = found.list().leftovers;
+        Ok(left.iter().map(|l| l.entries).sum::<usize>())
+    });
+    let others = match others {
+        Ok(0) | Err(_) => String::new(),
+        Ok(1) => ", 1 of them of no profile in this config".into(),
+        Ok(n) => format!(", {n} of them of no profile in this config"),
+    };
+    format!(
+        "Remove every sign-in in {BIN}'s vault{others}, and the vault's key? Every --config shares \
+         the vault. No organization is told. You sign each patient in again yourself after, and \
+         approve the sharing in Cerner again"
+    )
+}
+
+/// `auth reset`: every sign-in in the vault and the vault's key, whichever
+/// `--config` they are of. For a vault key that is lost, when no sign-in reads; the
+/// profiles, the patients they list and the browser profiles stay. It asks on a
+/// terminal and needs `--force` otherwise (exit 6), decided before the vault is
+/// opened.
+fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
+    let what = "remove every --config's sign-ins and the vault's key";
+    confirm::require_confirmable(force, ctx.common.interactive(), what)?;
+    if !force {
+        confirm::confirm(force, &reset_question(ctx))?;
+    }
+    ctx.note_vault();
+    let removed = ctx.lock.forget(|| ctx.vault.clear())?;
+    let v = json!({ "sessions_removed": removed });
+    output::emit(ctx.json(), "auth-reset", v, |_| {
+        println!("removed {removed} stored sign-in(s) and the vault's key");
     });
     Ok(())
 }
