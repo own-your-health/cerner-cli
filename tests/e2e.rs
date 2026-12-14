@@ -2493,3 +2493,18 @@ fn capitalised_takes_the_first_letter_whatever_its_width() {
     assert_eq!(commands::auth::capitalised("été"), "Été");
     assert_eq!(commands::auth::capitalised(""), "");
 }
+
+/// A profile removal that could not sweep the vault says so when the vault
+/// holds sign-ins, and when they could not be counted it says the count is
+/// unknown, and why, rather than nothing.
+#[test]
+fn an_uncounted_vault_is_said_not_read_as_empty() {
+    use commands::profiles::unswept_note;
+    assert_eq!(unswept_note(Ok(0), "adult1"), None);
+    let some = unswept_note(Ok(2), "adult1").unwrap();
+    assert!(some.contains("cerner profiles leftovers"), "{some}");
+    let e = CliError::Other("the vault's folder does not list".into());
+    let unknown = unswept_note(Err(e), "adult1").unwrap();
+    assert!(unknown.contains("is not known"), "{unknown}");
+    assert!(unknown.contains("does not list"), "{unknown}");
+}

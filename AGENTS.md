@@ -122,8 +122,11 @@ Medical records are the most sensitive data a household has.
 
 - `--json` on every command gives one schema-tagged document on stdout.
   `records export --ndjson` writes the stream instead, so `--json` with it is
-  a usage error (exit 2, health-records/v1 §1.1). A failure after the header
-  ends the stream with an incomplete trailer and the exit code.
+  a usage error (exit 2, health-records/v1 §1.1). A failure before the header
+  prints the error line, then its `--json` error document as stderr's last
+  line (`pk_med_records::fail_before_header` in `main`), with stdout empty, so
+  medrec reads its reason. A failure after the header ends the stream with an
+  incomplete trailer and the exit code.
 - The DTOs are `pk-med-records`' (medical-common `DESIGN.md` §1). A
   `PatientContext`'s `session` is the vault entry's name, never its content.
 - Arguments are checked before the Keychain or the network.

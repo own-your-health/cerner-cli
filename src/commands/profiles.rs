@@ -117,12 +117,10 @@ impl ProfileHost for Host<'_> {
             delete,
             drop_entry,
         )?;
-        if !swept.get() && count(&ctx.vault) > 0 {
-            ctx.note(format!(
-                "Only the sign-ins the profile lists were looked for: `{BIN} profiles leftovers` \
-                 lists any other kept under `{}`",
-                gone.storage()
-            ));
+        if !swept.get() {
+            if let Some(note) = unswept_note(count(&ctx.vault), gone.storage().as_str()) {
+                ctx.note(note);
+            }
         }
         Ok(())
     }
@@ -154,5 +152,22 @@ fn read_key(ctx: &Ctx) -> Result<(), CliError> {
     match ctx.vault.read_key()? {
         KeyState::Lost(e) => Err(lost_key(e)),
         KeyState::NoEntries | KeyState::Read => Ok(()),
+    }
+}
+
+/// What a removal that could not sweep the vault says: that only the listed
+/// sign-ins were looked for, when the vault holds any; and when it could not be
+/// counted, that the count is unknown and why, rather than nothing.
+pub fn unswept_note(count: Result<usize, CliError>, storage: &str) -> Option<String> {
+    let rest = format!("`{BIN} profiles leftovers` lists any other kept under `{storage}`");
+    match count {
+        Ok(0) => None,
+        Ok(_) => Some(format!(
+            "Only the sign-ins the profile lists were looked for: {rest}"
+        )),
+        Err(e) => Some(format!(
+            "Only the sign-ins the profile lists were looked for, and how many the vault holds is \
+             not known ({e}): {rest}"
+        )),
     }
 }

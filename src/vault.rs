@@ -57,9 +57,9 @@ pub fn sweep(vault: &Vault, gone: &StoredProfile) -> Result<bool, CliError> {
 
 /// How many sign-ins the vault holds, whoever's: cli-common's
 /// `Vault::entry_count` (v0.57.0), which counts the files and reads no
-/// keychain item. One it cannot list counts as none.
-pub fn count(vault: &Vault) -> usize {
-    vault.entry_count().unwrap_or(0)
+/// keychain item. A folder it cannot list is the error, never a count of 0.
+pub fn count(vault: &Vault) -> Result<usize, CliError> {
+    vault.entry_count()
 }
 
 /// One profile's sign-ins in the vault, one `SmartSession` per account. Each
@@ -166,10 +166,10 @@ mod tests {
     fn count_sees_what_the_vault_writes() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::new(pk_cli_auth::vault::MemoryKeys::new(), dir.path());
-        assert_eq!(count(&vault), 0);
+        assert_eq!(count(&vault).unwrap(), 0);
         vault.put("a/b", &pk_cli_secrets::Secret::new("x")).unwrap();
         vault.put("c/d", &pk_cli_secrets::Secret::new("y")).unwrap();
-        assert_eq!(count(&vault), 2);
+        assert_eq!(count(&vault).unwrap(), 2);
     }
     use pk_cli_auth::vault::MemoryKeys;
     use pk_cli_secrets::Secret;
