@@ -55,15 +55,11 @@ pub fn sweep(vault: &Vault, gone: &StoredProfile) -> Result<bool, CliError> {
     }
 }
 
-/// The extension of a vault entry's file: cli-common's own, which it does not
-/// export. `count_sees_what_the_vault_writes` fails when the two drift apart.
-const ENTRY_EXTENSION: &str = "pkv";
-
-/// How many sign-ins the vault holds, whoever's. Reads no keychain item.
+/// How many sign-ins the vault holds, whoever's: cli-common's
+/// `Vault::entry_count` (v0.57.0), which counts the files and reads no
+/// keychain item. One it cannot list counts as none.
 pub fn count(vault: &Vault) -> usize {
-    let files = std::fs::read_dir(vault.dir()).into_iter().flatten();
-    let entry = |f: &std::fs::DirEntry| f.path().extension().is_some_and(|e| e == ENTRY_EXTENSION);
-    files.flatten().filter(entry).count()
+    vault.entry_count().unwrap_or(0)
 }
 
 /// One profile's sign-ins in the vault, one `SmartSession` per account. Each
@@ -165,7 +161,7 @@ impl SessionStore for Sessions {
 mod tests {
     use super::*;
 
-    /// The count is of the files `Vault::put` writes, in the folder it writes them.
+    /// The count is of the entries `Vault::put` writes.
     #[test]
     fn count_sees_what_the_vault_writes() {
         let dir = tempfile::tempdir().unwrap();
