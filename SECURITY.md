@@ -22,12 +22,17 @@ on this repository. Please do not open a public issue.
   sign-in and the vault's key, for every `--config`. A command that is still
   running with a sign-in that was removed stops at its next request. No health
   system is told of a removal.
+- A keychain dialog nobody answers: at a terminal the command waits for it;
+  without one, it ends after 60 seconds with exit 3 (`key_not_read`), and
+  `CERNER_KEYCHAIN_WAIT` sets another wait.
 - **Profiles** keep logins apart. Every command that uses a sign-in names
   its profile, with no default. Each profile signs in in its own Chrome
   profile, so one portal account's cookies never sign in another. The
   config file holds each profile's patient contexts (patient ids, labels,
   organizations) and the household's organization aliases, so cerner writes
-  it owner-only (0600) and whole. `cerner config show` prints only the
+  it owner-only (0600) and whole. The first storage name written to it leaves
+  a copy of the file as it was beside it, `config.json.before-storage-names`
+  (owner-only), for going back to a release before. `cerner config show` prints only the
   profiles' names and patient counts, so its output can be shared to debug
   a setting.
 - **The sign-in redirect** ends at `127.0.0.1`, and its `state` and PKCE

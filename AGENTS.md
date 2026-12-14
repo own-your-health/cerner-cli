@@ -89,7 +89,8 @@ Medical records are the most sensitive data a household has.
   network. There is no default, and nothing else names one. `main` refuses the
   flag for the others (`Command::without_profile`).
   `tests/profile_required.rs` has every command; add a new one there.
-- A patient listed with no stored sign-in (`status.stored` is false) is what a
+- Every `auth status` row has `status.stored`. A patient listed with no stored
+  sign-in (`status.stored` is false) is what a
   sign-in cut off between those two writes, or an `auth reset`, leaves: `auth
   login` mends it, and nothing in the vault is left that no patient names.
 - Every write and removal of a sign-in holds the refresh lock, and checks there
@@ -113,15 +114,19 @@ Medical records are the most sensitive data a household has.
   refresh lock to `token-refresh.lock`, both beside the config. The in-process
   tests use a vault over `MemoryKeys` and a stand-in window that never runs
   Chrome.
-- If a `cerner` call hangs, it is waiting on a Keychain approval. Stop
-  calling it and tell the owner; a retry only raises another dialog.
+- If a `cerner` call hangs, it is waiting on a Keychain approval; without a
+  terminal it ends after 60 seconds with exit 3 (`key_not_read`). Stop calling
+  it and tell the owner; a retry only raises another dialog.
 
 ## Conventions
 
 - `--json` on every command gives one schema-tagged document on stdout.
   `records export --ndjson` writes the stream instead, so `--json` with it is
-  a usage error (exit 2, health-records/v1 §1.1). A failure after the header
-  ends the stream with an incomplete trailer and the exit code.
+  a usage error (exit 2, health-records/v1 §1.1). A failure before the header
+  prints the error line, then its `--json` error document as stderr's last
+  line (`pk_med_records::fail_before_header` in `main`), with stdout empty, so
+  medrec reads its reason. A failure after the header ends the stream with an
+  incomplete trailer and the exit code.
 - The DTOs are `pk-med-records`' (medical-common `DESIGN.md` §1). A
   `PatientContext`'s `session` is the vault entry's name, never its content.
 - Arguments are checked before the Keychain or the network.

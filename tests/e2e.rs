@@ -1299,6 +1299,7 @@ fn a_sign_in_that_does_not_read_asks_for_a_new_one_and_logout_removes_it() {
     let row = commands::auth::status_row(&c, &held);
     assert_eq!(row["status"]["authenticated"], false, "{row}");
     assert!(row["status"]["unreadable"].is_string(), "{row}");
+    assert_eq!(row["status"]["stored"], true, "{row}");
     assert_eq!(row["credential_in_keychain"], true);
     assert!(!row.to_string().contains("an-old-token"), "{row}");
     commands::auth::run(&ctx, &AuthCmd::Status).unwrap();
@@ -1963,6 +1964,7 @@ fn try_login(ctx: &Ctx, label: &str) -> Result<(), CliError> {
             timeout: 1,
         }),
     )
+    .map(drop)
 }
 
 fn logout(ctx: &Ctx, patient: Option<&str>) -> Result<(), CliError> {
@@ -1974,6 +1976,7 @@ fn logout(ctx: &Ctx, patient: Option<&str>) -> Result<(), CliError> {
             forget: false,
         }),
     )
+    .map(drop)
 }
 
 fn profiles(ctx: &Ctx, cmd: ProfilesWithoutAdopt) -> Result<(), CliError> {
@@ -2112,7 +2115,10 @@ fn a_keychain_that_does_not_give_the_key_stops_with_nothing_changed() {
             }
         };
         expect("login", try_login(&ctx, "adult1"));
-        expect("status", commands::auth::run(&ctx, &AuthCmd::Status));
+        expect(
+            "status",
+            commands::auth::run(&ctx, &AuthCmd::Status).map(drop),
+        );
         let who = signed_in(&ctx, "adult1");
         let c = contexts_of(&ctx, "adult1").remove(0);
         let live = ctx.live(&commands::transport().unwrap(), &who, &c);
@@ -2164,10 +2170,37 @@ fn a_lost_vault_key_is_named_and_reset() {
     ] {
         assert!(e.remedy().unwrap().contains("cerner auth reset"), "{e}");
     }
+    // `auth key` reports the lost key and returns its exit code through `run`,
+    // for `main` to end with: 1, as the README says.
+    let key = AuthCmd::Key(pk_cli_auth::key::KeyArgs {
+        no_dialog: true,
+        wait: None,
+    });
+    assert_eq!(commands::auth::run(&ctx, &key).unwrap(), 1);
     let reset = |ctx: &Ctx, force| commands::auth::run(ctx, &AuthCmd::Reset { force });
     assert_eq!(reset(&ctx, false).unwrap_err().exit_code(), 6);
     assert_eq!(files(dir).len(), 3);
-    reset(&ctx, true).unwrap();
+    // The family's `auth-reset/v1`: `entries_removed`, `sessions_removed` too
+    // (v0.2's name, deprecated), and who signs in again.
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    assert_eq!(v["entries_removed"], 3, "{v}");
+    assert_eq!(v["sessions_removed"], v["entries_removed"], "{v}");
+    assert_eq!(v["ended_at_provider"], false, "{v}");
+    assert!(
+        v["remedy"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cerner auth login --profile adult1 --org <ORG>"),
+        "{v}"
+    );
+    let text = commands::auth::reset_text(&v);
+    assert!(
+        text.starts_with(
+            "removed 3 stored sign-in(s) and the vault's key\nSign in again: `cerner auth login \
+             --profile adult1 --org <ORG>`"
+        ),
+        "{text}"
+    );
     assert!(files(dir).is_empty());
     reopen(&mut ctx, dir, &keys);
     ctx.update(|c| {
@@ -2407,4 +2440,71 @@ fn a_profile_with_settings_that_do_not_read_is_removed_whole_or_not_at_all() {
     assert_eq!(files(dir).len(), 1);
     let adult1 = ProfileName::parse("adult1").unwrap();
     assert!(!ctx.configured().unwrap().contains(&adult1));
+}
+
+/// Every status row says whether its sign-in is stored: `true` for a signed-in
+/// patient, `false` for one listed with none.
+#[test]
+fn every_status_row_says_whether_its_sign_in_is_stored() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path(), &mock, |_| {});
+    login(&ctx, "adult1");
+    let c = contexts(&ctx).remove(0);
+    let held = commands::auth::stored(&ctx, &acct1(&ctx), &c).unwrap();
+    let row = commands::auth::status_row(&c, &held);
+    assert_eq!(row["status"]["stored"], true, "{row}");
+    let row = commands::auth::status_row(&c, &commands::auth::Stored::Missing);
+    assert_eq!(row["status"]["stored"], false, "{row}");
+    assert_eq!(row["status"]["authenticated"], false, "{row}");
+}
+
+/// A config that does not read: the reset's remedy says who signs in again is
+/// not known, and why. A profile whose settings do not read is named, since it
+/// may have listed patients.
+#[test]
+fn a_reset_names_whom_it_cannot_tell_from_the_config() {
+    let mock = MockOracle::start();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let keys = Arc::new(MemoryKeys::new());
+    let ctx = upgraded(dir, &mock, &keys);
+    let config = dir.join("config.json");
+    let mut c: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["profiles"]["adult1"]["contexts"] = "not a list".into();
+    std::fs::write(&config, c.to_string()).unwrap();
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    let remedy = v["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("cerner auth login --profile adult1 --org <ORG>"),
+        "{remedy}"
+    );
+
+    std::fs::write(&config, "{broken").unwrap();
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    let remedy = v["remedy"].as_str().unwrap();
+    assert!(remedy.contains("which ones is not known"), "{remedy}");
+}
+
+#[test]
+fn capitalised_takes_the_first_letter_whatever_its_width() {
+    assert_eq!(commands::auth::capitalised("sign in"), "Sign in");
+    assert_eq!(commands::auth::capitalised("été"), "Été");
+    assert_eq!(commands::auth::capitalised(""), "");
+}
+
+/// A profile removal that could not sweep the vault says so when the vault
+/// holds sign-ins, and when they could not be counted it says the count is
+/// unknown, and why, rather than nothing.
+#[test]
+fn an_uncounted_vault_is_said_not_read_as_empty() {
+    use commands::profiles::unswept_note;
+    assert_eq!(unswept_note(Ok(0), "adult1"), None);
+    let some = unswept_note(Ok(2), "adult1").unwrap();
+    assert!(some.contains("cerner profiles leftovers"), "{some}");
+    let e = CliError::Other("the vault's folder does not list".into());
+    let unknown = unswept_note(Err(e), "adult1").unwrap();
+    assert!(unknown.contains("is not known"), "{unknown}");
+    assert!(unknown.contains("does not list"), "{unknown}");
 }

@@ -127,9 +127,9 @@ Release assets are `cerner-<target>.tar.gz` and `.sha256` for
 | `orgs alias <NAME> <ORG>`, `unalias <NAME>`, `aliases` | Your own names for tenants, kept in the config. Every `--org` takes them, on sign-in, export, documents, `api` and logout. |
 | `profiles list\|add\|rename\|remove\|leftovers` | The logins this install signs in as, one per portal account, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). |
 | `auth login --org <ORG> [--label <WHO>]` | Standalone patient launch in the profile's Chrome window (PKCE), keeping a refresh token. |
-| `auth status` / `auth logout [--forget]` | Each of the profile's sign-ins and its state (`auth-status/v1`), and whether this install has its client id (`clients`). `logout` removes one or all; `--forget` also clears the settings other than profiles. |
+| `auth status` / `auth logout [--forget]` | Each of the profile's sign-ins and its state (`auth-status/v1`), and whether this install has its client id (`clients`). Each row's `status.stored` is `true` when a sign-in is stored for the patient, one that does not read included, and `false` for a listed patient with none, as after an interrupted sign-in or a reset. `logout` removes one or all; `--forget` also clears the settings other than profiles. |
 | `auth key [--no-dialog] [--wait <SECONDS>]` | Asks the keychain for the vault's key and says what it did (`auth-key/v1`). Run it first after an install, at the screen. |
-| `auth reset` | Removes every sign-in and the vault's key, for every `--config`, and asks first (`auth-reset/v1`). |
+| `auth reset` | Removes every sign-in and the vault's key, for every `--config`, and asks first (`auth-reset/v1`, the family's: `entries_removed`, and `sessions_removed`, the same count, deprecated: it goes at the next minor version; `ended_at_provider: false`, since no health system is told; its `remedy` names `cerner auth login --profile <NAME> --org <ORG>` for each profile of this config that listed patients, or one whose settings do not read; when the config does not read, it says who signs in again is not known, and why). |
 | `auth probe --org <ORG>` | Whether the tenant knows this app's client id and redirect, and which sign-in host it sends a person to, without signing in (`auth-probe/v1`). |
 | `patients list [--status]` | The patients signed in, each with `self` or `proxy` (`patient-list/v1`). |
 | `records export --patient <ID> [--since D] --ndjson` | Every resource the health system serves, documents included, as `records-stream/v1`. |
@@ -149,12 +149,23 @@ one login's command never runs as another's. The other commands refuse it.
 | Exit code | When |
 |---|---|
 | 0 | OK |
-| 1 | Other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`cerner auth reset`), or it was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits. |
+| 1 | Other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`cerner auth reset`), or it was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits. |
 | 2 | Usage |
-| 3 | No sign-in is stored, the health system ended it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also `auth key` when it was not given the vault's key: a denied dialog, `--no-dialog` when one is needed, or `--wait` ran out (`error.reason` is `key_not_read`; nothing is lost). |
+| 3 | No sign-in is stored, the health system ended it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`CERNER_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `cerner auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key (a denied dialog, `--no-dialog` when one is needed, `--wait` ran out). |
 | 4 | Not found, or a name that matches several tenants |
 | 5 | The health system or the network failed, partway through an export too; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another cerner held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-ins: run it again to finish. |
 | 6 | A command that asks first (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document as the last line of stderr, so medrec
+reads why; stdout stays empty. `--ndjson` with `--json` is refused (exit 2),
+with its document on stdout as `--json` asks, since no stream begins.
 
 ## Profiles
 
@@ -175,6 +186,29 @@ the command says to look at `profiles leftovers`.
 `medrec refresh` finds a source's login by the profile's name. After a rename,
 bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
 --provider-profile <NEW NAME>`.
+
+### Upgrading to v0.3.0
+
+To v0.3.0 (cli-common v0.57.0, medical-common v0.6.21), nothing to do for
+sign-ins. Scripts change where they relied on one of these:
+
+- `auth-reset/v1` counts what went as `entries_removed`, with
+  `ended_at_provider: false`. `sessions_removed`, the same count, is still there
+  and deprecated: it goes at the next minor version. When the config does not
+  read, its `remedy` is there all the same and says why.
+- `auth status` has `status.stored` on every row: `true` is new, beside the
+  `false` of a patient listed with no stored sign-in.
+- A command that nobody watches no longer waits for ever for the keychain:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`).
+  `CERNER_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none. At a
+  terminal nothing changes.
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- `records export --ndjson` without `--json` that fails before its stream begins
+  ends stderr with its error document.
+
+Going back to v0.2.0 needs nothing: the config and the vault are as v0.2.0 left
+them.
 
 ### Upgrading to v0.2.0
 
